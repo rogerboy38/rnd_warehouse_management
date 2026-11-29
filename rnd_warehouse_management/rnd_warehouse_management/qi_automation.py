@@ -140,3 +140,55 @@ def create_non_conformity_on_qi_failure(doc, method=None):
             title="NC Auto-Creation Error",
             message=f"Failed to create NC for QI {doc.name}: {str(e)}",
         )
+
+
+# TASKS-414 Part B.3 (decision 402): a rejected Quality Inspection proposes a hold. Site config switch, OFF by
+# default; read with `_switch_on` like the other switches of this module.
+DRAFT_HOLD_SWITCH = "rnd_qi_draft_hold"
+HOLD_DOCTYPE = "Quality Hold"  # amb_w_spc (TASKS-414 Part B.1); read by name, the app is not imported
+
+
+def draft_hold_on_qi_rejection(doc, method=None):
+    """Quality Inspection `on_submit` (decision 402): when the inspection is Rejected and its lot (`batch_no`) links a
+    Batch AMB, create a DRAFT Quality Hold for that record: origin "Quality Inspection", linked to the inspection,
+    the reason naming it. A draft is not in force: Quality submits it (and is then checked as any placer) or
+    discards it. Nothing when the switch is off, the lot links no Batch AMB, the Quality Hold DocType is absent, or a
+    hold already names this inspection. Returns the draft's name or None. A failure to propose is logged under a
+    stable title and never fails the inspection's submit (as the Non Conformance proposal above)."""
+    if not _switch_on(frappe.conf.get(DRAFT_HOLD_SWITCH, 0)):
+        return None
+    if doc.get("status") != "Rejected" or not doc.get("batch_no"):
+        return None
+    if not frappe.db.exists("DocType", HOLD_DOCTYPE):
+        return None
+    if not frappe.get_meta("Batch").has_field("custom_batch_amb"):
+        return None
+    lot = frappe.db.get_value("Batch", doc.get("batch_no"), "custom_batch_amb")
+    if not lot:
+        return None
+    if frappe.db.exists(HOLD_DOCTYPE, {"quality_inspection": doc.get("name"), "docstatus": ["<", 2]}):
+        return None
+    try:
+        hold = frappe.get_doc(
+            {
+                "doctype": HOLD_DOCTYPE,
+                "lot": lot,
+                "reason": f"Quality Inspection {doc.get('name')} rejected (lot {doc.get('batch_no')})",
+                "origin": "Quality Inspection",
+                "quality_inspection": doc.get("name"),
+            }
+        )
+        # a system proposal: inserted as a draft whoever submits the inspection; submitting it is Quality's act
+        hold.insert(ignore_permissions=True)
+        frappe.msgprint(
+            f"A draft Quality Hold {hold.name} for lot record {lot} was proposed: Quality submits it to put the lot on hold.",
+            title="Quality Hold proposed",
+            indicator="orange",
+        )
+        return hold.name
+    except Exception as e:
+        frappe.log_error(
+            title="Quality Hold Proposal Error",
+            message=f"Failed to propose a Quality Hold for QI {doc.get('name')}: {str(e)}",
+        )
+        return None

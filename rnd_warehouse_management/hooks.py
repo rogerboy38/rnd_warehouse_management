@@ -73,7 +73,11 @@ doc_events = {
         "before_save": "rnd_warehouse_management.rnd_warehouse_management.warehouse.before_save"
     },
     "Quality Inspection": {
-        "on_submit": "rnd_warehouse_management.rnd_warehouse_management.qi_automation.create_non_conformity_on_qi_failure"
+        "on_submit": [
+            "rnd_warehouse_management.rnd_warehouse_management.qi_automation.create_non_conformity_on_qi_failure",
+            # TASKS-414 Part B.3 (decision 402): a draft Quality Hold; inert until site config rnd_qi_draft_hold is 1
+            "rnd_warehouse_management.rnd_warehouse_management.qi_automation.draft_hold_on_qi_rejection",
+        ]
     },
     # TASKS-406 (decisions 295, 297, 298, 323): the shipping check; inert until site config amb_shipping_check is 1
     "Delivery Note": {
