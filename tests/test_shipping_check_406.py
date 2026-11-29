@@ -46,6 +46,7 @@ class Site:
 
 	def __init__(self, switch=1, roles=("Sales User",), batch_items=("IT",), coa_installed=True, amb_fields=None, rule=None):
 		self.amb_of, self.lots, self.certs, self.customers = {}, {}, [], {}
+		self.certs2 = []  # COA AMB2 (the internal certificate): no customers list, no shared state
 		self.switch, self.roles, self.batch_items, self.coa_installed = switch, roles, batch_items, coa_installed
 		self.amb_fields = ("status_source", "parent_batch_amb") if amb_fields is None else amb_fields
 		self.rule = rule  # None: the stand-in below; else a callable (the certificates app's real rule, cross-app)
@@ -65,6 +66,15 @@ class Site:
 				"filled_by": filled_by, "approved_by": approved_by}
 		)
 		self.customers[name] = list(customers)
+		return self
+
+	def cert2(self, name, lot, state="Approved", docstatus=0, result="Pass", filled_by="filler-a",
+			approved_by="approver-b"):
+		"""A COA AMB2 of `lot`: its state field is `workflow_state`; it stands only Approved at docstatus 0."""
+		self.certs2.append(
+			{"name": name, "batch_reference": lot, "workflow_state": state, "docstatus": docstatus, "result": result,
+				"filled_by": filled_by, "approved_by": approved_by}
+		)
 		return self
 
 	def frappe(self):
@@ -118,8 +128,16 @@ class Site:
 					and c["workflow_state_1"] == filters["workflow_state_1"]
 					and c["docstatus"] == filters["docstatus"]
 				]
-			if dt == "COA AMB2":
-				return []
+			if dt == "COA AMB2":  # the same shape, its own state field (the real rule's STATE_FIELD)
+				assert "workflow_state_1" not in filters, filters
+				return [
+					{"name": c["name"], "overall_result": c["result"], "approval_date": None, "modified": None,
+						"approved_by": c["approved_by"], "filled_by": c["filled_by"]}
+					for c in self.certs2
+					if c["batch_reference"] == filters["batch_reference"]
+					and c["workflow_state"] == filters["workflow_state"]
+					and c["docstatus"] == filters["docstatus"]
+				]
 			if dt == "Customer Item":
 				assert filters["parentfield"] == "custom_coa_customers" and filters["parenttype"] == "COA AMB"
 				return [{"customer": c} for c in self.customers.get(filters["parent"], [])]
@@ -131,8 +149,17 @@ class Site:
 	def standing(self, lot, doctype, name):
 		"""The stand-in for amb_w_tds `standing_certificates` (decision 395): COA AMB Approved at docstatus 0 or
 		Certificate Shared at docstatus 1, a result that maps to a lot status, approved by a recorded person other
-		than its recorded filler. TestTheRealRuleAgrees fails when this and the real rule differ."""
+		than its recorded filler; COA AMB2 only Approved at docstatus 0 (it has no shared state). TestTheRealRuleAgrees
+		fails when this and the real rule differ."""
 		out = []
+		for c in self.certs2:
+			if c["batch_reference"] != lot or (c["workflow_state"], c["docstatus"]) != ("Approved", 0):
+				continue
+			if c["result"] not in ("Pass", "Fail", "Partial"):
+				continue
+			if not (c["approved_by"] and c["filled_by"] and c["approved_by"] != c["filled_by"]):
+				continue
+			out.append({"doctype": "COA AMB2", "name": c["name"], "result": c["result"]})
 		for c in self.certs:
 			if c["batch_reference"] != lot or (c["workflow_state_1"], c["docstatus"]) not in (("Approved", 0), ("Certificate Shared", 1)):
 				continue
@@ -302,6 +329,49 @@ class TestTheRealRuleAgrees(unittest.TestCase):
 		dict(result=""),
 	)
 
+	CASES2 = (
+		dict(),
+		dict(filled_by=None),
+		dict(approved_by=None),
+		dict(filled_by="same-c", approved_by="same-c"),
+		dict(state="Approved", docstatus=1),
+		dict(state="Certificate Shared", docstatus=1),
+		dict(state="Approved", docstatus=2),
+		dict(state="Draft", docstatus=0),
+		dict(result="Fail"),
+		dict(result="Partial"),
+		dict(result="No Tests"),
+	)
+
+	def test_with_coa_amb2_the_stand_in_and_the_real_rule_give_the_same_certificates(self):
+		"""Order aside (check 2 does not depend on it): the same set, COA AMB2 alone and beside a COA AMB."""
+		for beside in (None, dict(), dict(state="Approved", docstatus=0), dict(filled_by=None)):
+			for case in self.CASES2:
+				with self.subTest(case=case, beside=beside):
+					site = Site().lot("L").batch("B-L", "L").cert2("C2-1", "L", **case)
+					if beside is not None:
+						site.cert("COA-1", "L", **beside)
+					f = site.frappe()
+					with mock.patch.object(self.rules, "frappe", f):
+						real = self.rules.standing_certificates("L", None, None)
+					self.assertEqual(
+						sorted((c["doctype"], c["name"], c["result"]) for c in real),
+						sorted((c["doctype"], c["name"], c["result"]) for c in site.standing("L", None, None)),
+					)
+		# the cases are not vacuous: an Approved COA AMB2 stands, a Draft does not
+		site = Site().lot("L").cert2("C2-1", "L")
+		self.assertEqual(site.standing("L", None, None), [{"doctype": "COA AMB2", "name": "C2-1", "result": "Pass"}])
+
+	def test_the_check_with_the_real_rule_and_a_coa_amb2_nearer(self):
+		site = Site().lot("L").lot("SUB", parent="L").batch("B-S", "SUB").cert("COA-L", "L").cert2("C2-SUB", "SUB")
+		f = site.frappe()
+		site.rule = lambda lot, doctype, name: self._call(f, lot, doctype, name)
+		with self.assertRaises(Refused) as caught:
+			site.run(Doc(rows=[row("B-S")]))
+		self.assertIn("lot record SUB, the nearest record with a certificate", str(caught.exception))
+		site.certs2[0]["filled_by"] = None  # not in force by the real rule: the lot's COA AMB decides
+		self.assertEqual(site.run(Doc(rows=[row("B-S")]))["refused"], [])
+
 	def real(self, site):
 		f = site.frappe()
 		with mock.patch.object(self.rules, "frappe", f):
@@ -365,6 +435,29 @@ class TestTheWalkUp(unittest.TestCase):
 			site.run(Doc(rows=[row("B-C")]))
 		self.assertIn("the COA AMB of lot record SUB, the nearest record with a certificate", str(caught.exception))
 		site.certs[1].update(workflow_state_1="Certificate Shared", docstatus=1)
+		self.assertEqual(site.run(Doc(rows=[row("B-C")]))["refused"], [])
+
+	def test_a_sub_lots_own_approved_coa_amb2_is_the_nearest_record_and_refuses_check_2(self):
+		"""Decision 388 as built with 395 (a change from TASKS-406, which read COA AMB only): an Approved COA AMB2 of
+		the sub-lot is a certificate in force by the certificates app's rule, so the sub-lot is the nearest record
+		with a certificate; a COA AMB2 is never Certificate Shared and lists no customer, so check 2 refuses, even
+		with a shared Pass COA AMB listing the customer on the lot above."""
+		site = Site().lot("L").lot("SUB", parent="L").lot("C", parent="SUB").batch("B-C", "C")
+		site.cert("COA-L", "L").cert2("C2-SUB", "SUB")
+		with self.assertRaises(Refused) as caught:
+			site.run(Doc(rows=[row("B-C")]))
+		text = str(caught.exception)
+		self.assertIn("check 2 (a COA AMB of the lot is Certificate Shared): the COA AMB of lot record SUB, the nearest record with a certificate", text)
+		self.assertIn("COA AMB2 C2-SUB", text)
+		# not in force (no filler recorded, a Draft, submitted): it does not hide the lot's shared certificate
+		for case in (dict(filled_by=None), dict(state="Draft"), dict(state="Approved", docstatus=1)):
+			with self.subTest(case=case):
+				site.certs2[:] = []
+				site.cert2("C2-SUB", "SUB", **case)
+				self.assertEqual(site.run(Doc(rows=[row("B-C")]))["refused"], [])
+		# a COA AMB2 beside a shared Pass COA AMB on the same record: the COA AMB is enough
+		site.certs2[:] = []
+		site.cert2("C2-L", "L")
 		self.assertEqual(site.run(Doc(rows=[row("B-C")]))["refused"], [])
 
 	def test_a_certificate_on_the_lot_covers_a_container_two_levels_down(self):
@@ -476,6 +569,28 @@ class TestOverride(unittest.TestCase):
 		kind, text = doc.add_comment.call_args[0]
 		self.assertEqual(kind, "Info")
 		self.assertIn("QC hold override (submit) by user-a: row 1 of items: Batch B-L, lot record L (status Pending, qty 5.0, from Stores)", text)
+
+
+	def test_an_override_under_a_hand_hold_passes_and_leaves_its_record(self):
+		"""TASKS-414 (decision 401): QC Hold Override still passes the shipping check under a hand hold, recorded: ONE
+		Info Comment at on_submit naming the held record; without the role the same document is refused."""
+		site = Site(roles=("QC Hold Override",)).lot("L", status="Hold", source="Hold action").lot("S", parent="L")
+		site.batch("B-S", "S").cert("COA-L", "L")
+		doc = Doc(rows=[row("B-S")])
+		out = site.run(doc, "before_validate")
+		self.assertEqual((out["judged"], out["overridden"]), (True, True))
+		self.assertEqual(out["refused"], ["row 1 of items: Batch B-S, lot record S"])
+		doc.add_comment.assert_not_called()  # recorded at on_submit, once
+		site.run(doc, "on_submit")
+		site.run(doc, "on_submit")
+		doc.add_comment.assert_called_once()
+		kind, text = doc.add_comment.call_args[0]
+		self.assertEqual(kind, "Info")
+		self.assertIn("QC hold override (submit) by user-a: row 1 of items: Batch B-S, lot record S (status Hold action on L", text)
+		site.roles = ("Sales User",)
+		with self.assertRaises(Refused) as caught:
+			site.run(Doc(rows=[row("B-S")]))
+		self.assertIn("check 1 (released)", str(caught.exception))
 
 
 class TestWiring(unittest.TestCase):
