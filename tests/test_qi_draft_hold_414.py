@@ -20,7 +20,7 @@ class QI(dict):
 		super().__init__(status=status, batch_no=batch_no, name=name)
 
 
-def site(switch=1, amb="LOT-1", hold_doctype=True, existing=False, insert_raises=None):
+def site(switch=1, amb="LOT-1", hold_doctype=True, existing=False, insert_raises=None, has_function=True):
 	f = mock.MagicMock()
 	f.conf = {} if switch is None else {"rnd_qi_draft_hold": switch}
 	made = []
@@ -36,16 +36,19 @@ def site(switch=1, amb="LOT-1", hold_doctype=True, existing=False, insert_raises
 	f.get_meta.return_value.has_field.return_value = True
 	f.db.get_value.side_effect = lambda dt, name, field: amb if (dt, field) == ("Batch", "custom_batch_amb") else None
 
-	def get_doc(values):
-		hold = mock.MagicMock()
-		hold.name = "QH-1"
-		hold.values = values
+	def make_draft(lot, quality_inspection, reason):
 		if insert_raises:
-			hold.insert.side_effect = insert_raises
-		made.append(hold)
-		return hold
+			raise insert_raises
+		made.append({"lot": lot, "quality_inspection": quality_inspection, "reason": reason})
+		return "QH-1"
 
-	f.get_doc.side_effect = get_doc
+	def get_attr(path):
+		if not has_function:
+			raise AttributeError(path)
+		assert path == qa.DRAFT_FOR_INSPECTION, path
+		return make_draft
+
+	f.get_attr.side_effect = get_attr
 	return f, made
 
 
@@ -59,20 +62,20 @@ class TestTheDraftHold(unittest.TestCase):
 	def test_a_rejected_inspection_of_a_linked_lot_makes_one_draft(self):
 		out, made, f = run(QI())
 		self.assertEqual(out, "QH-1")
-		(hold,) = made
 		self.assertEqual(
-			hold.values,
-			{
-				"doctype": "Quality Hold",
-				"lot": "LOT-1",
-				"reason": "Quality Inspection QI-1 rejected (lot B-1)",
-				"origin": "Quality Inspection",
-				"quality_inspection": "QI-1",
-			},
+			made,
+			[{"lot": "LOT-1", "quality_inspection": "QI-1", "reason": "Quality Inspection QI-1 rejected (lot B-1)"}],
 		)
-		hold.insert.assert_called_once_with(ignore_permissions=True)
-		hold.submit.assert_not_called()  # a draft: not in force
-		self.assertNotIn("docstatus", hold.values)
+		# decision 416: the handler writes no origin and inserts no document itself; the lot app's function does
+		f.get_doc.assert_not_called()
+		f.get_attr.assert_called_once_with(
+			"amb_w_spc.sfc_manufacturing.doctype.quality_hold.quality_hold.draft_for_inspection"
+		)
+
+	def test_a_lot_app_without_the_function_is_logged_and_never_fails_the_inspection(self):
+		out, made, f = run(QI(), has_function=False)
+		self.assertEqual((out, made), (None, []))
+		self.assertEqual(f.log_error.call_args.kwargs["title"], "Quality Hold Proposal Error")
 
 	def test_the_switch_is_off_by_default_and_off_words_are_off(self):
 		for switch in (None, 0, "0", "false", "off"):

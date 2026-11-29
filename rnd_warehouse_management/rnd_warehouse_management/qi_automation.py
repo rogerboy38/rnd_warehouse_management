@@ -146,6 +146,8 @@ def create_non_conformity_on_qi_failure(doc, method=None):
 # default; read with `_switch_on` like the other switches of this module.
 DRAFT_HOLD_SWITCH = "rnd_qi_draft_hold"
 HOLD_DOCTYPE = "Quality Hold"  # amb_w_spc (TASKS-414 Part B.1); read by name, the app is not imported
+# TASKS-419 (decision 416): amb_w_spc's server-only function that makes the inspection's draft (not whitelisted)
+DRAFT_FOR_INSPECTION = "amb_w_spc.sfc_manufacturing.doctype.quality_hold.quality_hold.draft_for_inspection"
 
 
 def draft_hold_on_qi_rejection(doc, method=None):
@@ -153,8 +155,10 @@ def draft_hold_on_qi_rejection(doc, method=None):
     Batch AMB, create a DRAFT Quality Hold for that record: origin "Quality Inspection", linked to the inspection,
     the reason naming it. A draft is not in force: Quality submits it (and is then checked as any placer) or
     discards it. Nothing when the switch is off, the lot links no Batch AMB, the Quality Hold DocType is absent, or a
-    hold already names this inspection. Returns the draft's name or None. A failure to propose is logged under a
-    stable title and never fails the inspection's submit (as the Non Conformance proposal above)."""
+    hold already names this inspection. Returns the draft's name or None. A failure to propose (also: an amb_w_spc
+    without `draft_for_inspection`) is logged under a stable title and never fails the inspection's submit (as the
+    Non Conformance proposal above). The draft is made by amb_w_spc's `draft_for_inspection` (decision 416): the
+    server sets origin and the link; a hand-made hold cannot carry them, so it cannot suppress this draft."""
     if not _switch_on(frappe.conf.get(DRAFT_HOLD_SWITCH, 0)):
         return None
     if doc.get("status") != "Rejected" or not doc.get("batch_no"):
@@ -169,23 +173,20 @@ def draft_hold_on_qi_rejection(doc, method=None):
     if frappe.db.exists(HOLD_DOCTYPE, {"quality_inspection": doc.get("name"), "docstatus": ["<", 2]}):
         return None
     try:
-        hold = frappe.get_doc(
-            {
-                "doctype": HOLD_DOCTYPE,
-                "lot": lot,
-                "reason": f"Quality Inspection {doc.get('name')} rejected (lot {doc.get('batch_no')})",
-                "origin": "Quality Inspection",
-                "quality_inspection": doc.get("name"),
-            }
+        # TASKS-419 (decision 416): the draft is made by the lot app's own server function, looked up when called.
+        # It marks the document with a key a client cannot send, and only a hold made through it keeps origin
+        # "Quality Inspection" and the link to the inspection; a hold made any other way is "By hand" with no link.
+        # It inserts a draft (a system proposal, whoever submits the inspection); submitting it is Quality's act.
+        make_draft = frappe.get_attr(DRAFT_FOR_INSPECTION)
+        name = make_draft(
+            lot, doc.get("name"), f"Quality Inspection {doc.get('name')} rejected (lot {doc.get('batch_no')})"
         )
-        # a system proposal: inserted as a draft whoever submits the inspection; submitting it is Quality's act
-        hold.insert(ignore_permissions=True)
         frappe.msgprint(
-            f"A draft Quality Hold {hold.name} for lot record {lot} was proposed: Quality submits it to put the lot on hold.",
+            f"A draft Quality Hold {name} for lot record {lot} was proposed: Quality submits it to put the lot on hold.",
             title="Quality Hold proposed",
             indicator="orange",
         )
-        return hold.name
+        return name
     except Exception as e:
         frappe.log_error(
             title="Quality Hold Proposal Error",

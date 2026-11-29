@@ -263,6 +263,56 @@ class TestDecision395(unittest.TestCase):
 		self.assertNotIn("import amb_w_tds", inspect.getsource(s))  # never imported at module load
 
 
+class TestDecision413(unittest.TestCase):
+	"""TASKS-419: the tests the verifier found missing (the code was right; no test failed without the rule)."""
+
+	def in_force(self, site):
+		"""The certificates app says every certificate of the record is in force; state and docstatus are then this
+		check's own tests (check 2 needs a COA AMB that IS Certificate Shared, submitted)."""
+		site.rule = lambda lot, doctype, name: [
+			{"doctype": "COA AMB", "name": c["name"], "result": c["result"]} for c in site.certs if c["batch_reference"] == lot
+		]
+		return site
+
+	def test_s3b_the_nearest_certificate_in_force_is_approved_pass_and_not_yet_shared(self):
+		# Approved with result Pass, in force, not yet Certificate Shared: check 2 refuses. Three shapes, so that
+		# dropping the state test alone, or the docstatus test alone, turns one of them red.
+		for state, docstatus in (("Approved", 0), ("Approved", 1), ("Certificate Shared", 0)):
+			with self.subTest(state=state, docstatus=docstatus):
+				site = self.in_force(released_lot(Site(), state=state, docstatus=docstatus))
+				with self.assertRaises(Refused) as caught:
+					site.run(Doc(rows=[row("B-L")]))
+				self.assertIn(
+					"check 2 (a COA AMB of the lot is Certificate Shared): the certificate in force on lot record L, "
+					f"the nearest record with one, is not a Certificate Shared COA AMB with result Pass: COA AMB COA-1 ({state}, Pass)",
+					str(caught.exception),
+				)
+		# ... and the same certificate once it is Certificate Shared, submitted: allowed
+		site = self.in_force(released_lot(Site()))
+		self.assertEqual(site.run(Doc(rows=[row("B-L")]))["refused"], [])
+
+	def test_s11_a_delivery_note_to_an_internal_customer_is_judged_like_any_other(self):
+		"""Decision 404: no exemption. The internal customer is on no certificate's list: refused at check 3; a
+		Pending lot to an internal customer: refused at check 1; the document is judged, not skipped."""
+		internal = dict(is_internal_customer=1, represents_company="CO-2")
+		site = released_lot(Site())
+		with self.assertRaises(Refused) as caught:
+			site.run(Doc(rows=[row("B-L")], customer="INTERNAL-1", **internal))
+		self.assertIn("check 3 (the customer is on the certificate's customers list): customer INTERNAL-1 is not on", str(caught.exception))
+		site = Site().lot("L", status="Pending").batch("B-L", "L")
+		with self.assertRaises(Refused) as caught:
+			site.run(Doc(rows=[row("B-L")], customer="INTERNAL-1", **internal))
+		self.assertIn("check 1 (released): quality status is Pending", str(caught.exception))
+		# listed on the certificate, an internal customer passes as any customer does, and IS judged
+		site = released_lot(Site(), customers=("INTERNAL-1",))
+		out = site.run(Doc(rows=[row("B-L")], customer="INTERNAL-1", **internal))
+		self.assertEqual((out["judged"], out["refused"]), (True, []))
+		# the same for a Sales Invoice with stock update
+		site = Site().lot("L", status="Pending").batch("B-L", "L")
+		with self.assertRaises(Refused):
+			site.run(Doc("Sales Invoice", rows=[row("B-L")], customer="INTERNAL-1", update_stock=1, **internal))
+
+
 class TestTheMessage(unittest.TestCase):
 	def test_one_failing_lot_per_line_as_an_html_list_each_line_escaped(self):
 		site = Site().lot("L", status="Pending").lot("M", status="Failed").batch("B-L", "L").batch("B-M", "M")
