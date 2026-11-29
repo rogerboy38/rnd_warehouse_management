@@ -1,0 +1,207 @@
+"""Shipping check (TASKS-406; Hugh's decisions 295, 297, 298, 323; VM3's F9).
+
+A Delivery Note, and a Sales Invoice that updates stock, is refused at submit when one of the lots it ships fails
+one of three checks, each with its own message:
+
+  1. the lot is RELEASED: its Batch AMB `quality_status` is Passed and no record on the way up `parent_batch_amb` is
+     on a hand hold ("Hold action", decision 323; loop guard as in the QC hold gate). This is the QC hold gate's own
+     verdict (`qc_hold_gate.batch_verdict`), reused as it is;
+  2. a COA AMB of the lot is in state Certificate Shared (submitted, docstatus 1). "Of the lot" walks up (decision
+     297): a certificate on a lot covers its sub-lots and containers, so a certificate naming the row's record or any
+     record above it on the same walk counts;
+  3. the document's customer is on that certificate's customers list (`custom_coa_customers`, rows of Customer
+     Item, field `customer`). When several shared certificates stand on the walk, one that lists the customer is
+     enough (for ruling).
+
+Rows judged: every row of `items` and of `packed_items` (the stock rows of a product bundle; for ruling) that names a
+lot (its `batch_no`, or the batches of its Serial and Batch Bundle). As in the QC hold gate (decision 69), it fails
+closed: a lot whose Batch links no Batch AMB is refused (check 1), and a row of a batch-tracked item that names no lot
+is refused (ERPNext would pick the lot itself while posting, after this hook). A row of an item that is not batch-
+tracked is not judged. A return (`is_return`) and a Sales Invoice without `update_stock` are not judged: no stock
+leaves. A row out of a warehouse flagged QC hold is judged by the same three checks, no more (for ruling).
+
+Switch (for ruling): the site config key `amb_shipping_check` (`bench --site <site> set-config amb_shipping_check 1`).
+Off (absent, 0) by default, so installing the code changes nothing until it is turned on; no DocType, Custom Field,
+fixture or migrate.
+
+Override: the QC hold gate's role `QC Hold Override` (decisions 69, 301, 304; no new role). An override leaves the
+same record as the Stock Entry gate: ONE Info Comment on the document, written at `on_submit` (`qc_hold_gate._record`).
+
+WHERE: as the Stock Entry gate, `before_validate` when the action is submit (Frappe 16.17.5 runs it even under
+`ignore_validate`) and again at `on_submit` (second line, after the ledger). Cancel is not judged: it brings stock
+back.
+"""
+
+import frappe
+from frappe import _
+from frappe.utils import cint
+
+from rnd_warehouse_management.rnd_warehouse_management import qc_hold_gate as gate
+
+SWITCH = "amb_shipping_check"
+CERTIFICATE = "COA AMB"
+CERTIFICATE_STATE_FIELD = "workflow_state_1"
+SHARED = "Certificate Shared"
+CUSTOMERS_TABLE = "custom_coa_customers"
+CUSTOMER_ROW = "Customer Item"
+SHIPPING_DOCTYPES = ("Delivery Note", "Sales Invoice")
+ROW_TABLES = ("items", "packed_items")
+# the names of the three checks; translated where a message is built (a module-level `_()` needs a site)
+CHECKS = {
+	1: "released",
+	2: "a COA AMB of the lot is Certificate Shared",
+	3: "the customer is on the certificate's customers list",
+}
+
+
+def is_on():
+	return bool(cint(frappe.conf.get(SWITCH)))
+
+
+def ships_stock(doc):
+	"""True when the document takes stock out: a Delivery Note, or a Sales Invoice with `update_stock`; not a return."""
+	if cint(doc.get("is_return")):
+		return False
+	if doc.get("doctype") == "Sales Invoice":
+		return bool(cint(doc.get("update_stock")))
+	return doc.get("doctype") == "Delivery Note"
+
+
+def _chain(amb, cache):
+	"""The names on the walk up from `amb`, `amb` first (the QC hold gate's walk; it has already passed check 1)."""
+	if not gate._amb_fields(cache)[0]:
+		return [amb]
+	rows, _held, _missing = gate.walk_up(amb, cache)
+	return list(rows) or [amb]
+
+
+def shared_certificates(names):
+	"""[(name, batch_reference)] of COA AMB in Certificate Shared (docstatus 1) naming one of `names`."""
+	if not frappe.db.exists("DocType", CERTIFICATE):
+		return None
+	return [
+		(r["name"], r["batch_reference"])
+		for r in frappe.get_all(
+			CERTIFICATE,
+			filters={"batch_reference": ["in", list(names)], CERTIFICATE_STATE_FIELD: SHARED, "docstatus": 1},
+			fields=["name", "batch_reference"],
+		)
+	]
+
+
+def listed_customers(certificate):
+	return {
+		r["customer"]
+		for r in frappe.get_all(
+			CUSTOMER_ROW,
+			filters={"parenttype": CERTIFICATE, "parent": certificate, "parentfield": CUSTOMERS_TABLE},
+			fields=["customer"],
+		)
+		if r.get("customer")
+	}
+
+
+def lot_verdict(batch, customer, cache):
+	"""(check, why, status, record): check None when the lot passes all three, else the number of the first that
+	fails. `record` is the lot record the Batch links (None when it links none)."""
+	ok, why, status = gate.batch_verdict(batch, cache)
+	amb = frappe.db.get_value("Batch", batch, gate.BATCH_AMB_FIELD) if frappe.get_meta("Batch").has_field(
+		gate.BATCH_AMB_FIELD
+	) else None
+	if not ok:
+		return 1, why, status, amb
+	names = _chain(amb, cache)
+	certificates = shared_certificates(names)
+	if certificates is None:
+		return 2, _("COA AMB is not installed"), "no COA AMB", amb
+	if not certificates:
+		return (
+			2,
+			_("no COA AMB of lot record {0} or of a record above it is {1}").format(amb, SHARED),
+			"no shared certificate",
+			amb,
+		)
+	for name, _reference in certificates:
+		if customer and customer in listed_customers(name):
+			return None, "", status, amb
+	return (
+		3,
+		_("customer {0} is not on the customers list of {1}").format(
+			customer or _("(none)"), ", ".join(f"{CERTIFICATE} {n}" for n, _r in certificates)
+		),
+		"customer not listed",
+		amb,
+	)
+
+
+def refusals(doc):
+	"""[(label, warehouse, why, status, qty)] per lot that fails, in the QC hold gate's record shape (label names the
+	row, the Batch, the record and the check)."""
+	customer = doc.get("customer")
+	cache, out, seen = {}, [], {}
+	for table in ROW_TABLES:
+		for row in doc.get(table) or []:
+			wh = row.get("warehouse")
+			where = _("row {0} of {1}").format(row.get("idx") or "?", table)
+			batches = gate.row_batches(row)
+			if not batches:
+				if frappe.db.get_value("Item", row.get("item_code"), "has_batch_no"):
+					out.append(
+						(
+							_("{0}: item {1}, no lot named").format(where, row.get("item_code")),
+							wh,
+							_("check 1 ({0}): no lot is named on the row").format(_(CHECKS[1])),
+							"no lot named",
+							abs(row.get("qty") or 0),
+						)
+					)
+				continue
+			for batch, qty in batches:
+				if batch not in seen:
+					seen[batch] = lot_verdict(batch, customer, cache)
+				check, why, status, amb = seen[batch]
+				if check is None:
+					continue
+				out.append(
+					(
+						_("{0}: Batch {1}, lot record {2}").format(where, batch, amb or _("none")),
+						wh,
+						_("check {0} ({1}): {2}").format(check, _(CHECKS[check]), why),
+						status,
+						qty,
+					)
+				)
+	return out
+
+
+_METHODS = ("before_validate", "on_submit")
+
+
+def check_shipping(doc, method=None):
+	"""doc_events hook for Delivery Note and Sales Invoice. Returns {"judged", "refused", "overridden"} (None when the
+	method is not one of the two, or a plain save), so a test can see that the check really judged."""
+	if method not in _METHODS:
+		return None
+	if method == "before_validate" and getattr(doc, "_action", None) != "submit":
+		return None
+	if not is_on():
+		return {"judged": False, "why": "switch off", "refused": [], "overridden": False}
+	if not ships_stock(doc):
+		return {"judged": False, "why": "no stock leaves", "refused": [], "overridden": False}
+	bad = refusals(doc)
+	result = {"judged": True, "refused": [b[0] for b in bad], "overridden": False}
+	if not bad:
+		return result
+	if gate.OVERRIDE_ROLE in frappe.get_roles():
+		gate._record(doc, "submit", bad, method)
+		result["overridden"] = True
+		return result
+	lines = "\n".join(f"- {label}: {why}" for label, _w, why, _s, _q in bad)
+	frappe.throw(
+		_(
+			"This {0} ships lots that are not released for shipping. A lot ships only when it is released, a COA AMB of it is Certificate Shared, and the customer is on that certificate's customers list:"
+		).format(_(doc.get("doctype") or "document"))
+		+ "\n"
+		+ lines,
+		title=_("Shipping check"),
+	)

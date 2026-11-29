@@ -74,6 +74,15 @@ doc_events = {
     },
     "Quality Inspection": {
         "on_submit": "rnd_warehouse_management.rnd_warehouse_management.qi_automation.create_non_conformity_on_qi_failure"
+    },
+    # TASKS-406 (decisions 295, 297, 298, 323): the shipping check; inert until site config amb_shipping_check is 1
+    "Delivery Note": {
+        "before_validate": "rnd_warehouse_management.rnd_warehouse_management.shipping_check.check_shipping",
+        "on_submit": "rnd_warehouse_management.rnd_warehouse_management.shipping_check.check_shipping"
+    },
+    "Sales Invoice": {
+        "before_validate": "rnd_warehouse_management.rnd_warehouse_management.shipping_check.check_shipping",
+        "on_submit": "rnd_warehouse_management.rnd_warehouse_management.shipping_check.check_shipping"
     }
 }
 
