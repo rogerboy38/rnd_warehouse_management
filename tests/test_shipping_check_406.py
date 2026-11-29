@@ -44,9 +44,10 @@ def row(batch=None, item="IT", qty=5, idx=1, warehouse="Stores", bundle=None):
 class Site:
 	"""The sandbox's data, in memory: Batch -> Batch AMB, Batch AMB records, COA AMB certificates, customers."""
 
-	def __init__(self, switch=1, roles=("Sales User",), batch_items=("IT",), coa_installed=True):
+	def __init__(self, switch=1, roles=("Sales User",), batch_items=("IT",), coa_installed=True, amb_fields=None):
 		self.amb_of, self.lots, self.certs, self.customers = {}, {}, [], {}
 		self.switch, self.roles, self.batch_items, self.coa_installed = switch, roles, batch_items, coa_installed
+		self.amb_fields = ("status_source", "parent_batch_amb") if amb_fields is None else amb_fields
 
 	def lot(self, name, status="Passed", parent=None, source=None):
 		self.lots[name] = {"quality_status": status, "parent_batch_amb": parent, "status_source": source}
@@ -56,8 +57,10 @@ class Site:
 		self.amb_of[batch] = amb
 		return self
 
-	def cert(self, name, lot, state="Certificate Shared", docstatus=1, customers=(CUSTOMER,)):
-		self.certs.append({"name": name, "batch_reference": lot, "workflow_state_1": state, "docstatus": docstatus})
+	def cert(self, name, lot, state="Certificate Shared", docstatus=1, customers=(CUSTOMER,), result="Pass"):
+		self.certs.append(
+			{"name": name, "batch_reference": lot, "workflow_state_1": state, "docstatus": docstatus, "result": result}
+		)
 		self.customers[name] = list(customers)
 		return self
 
@@ -71,7 +74,7 @@ class Site:
 
 		def get_meta(dt):
 			m = mock.MagicMock()
-			m.has_field.side_effect = lambda fn: True
+			m.has_field.side_effect = lambda fn: dt != "Batch AMB" or fn in self.amb_fields
 			return m
 
 		f.get_meta.side_effect = get_meta
@@ -87,6 +90,7 @@ class Site:
 				if rec is None:
 					return None
 				if as_dict:
+					assert all(k in self.amb_fields or k == "quality_status" for k in field), field  # no absent column
 					return {k: rec.get(k) for k in field}
 				return rec.get(field)
 			raise AssertionError((dt, name, field))
@@ -99,7 +103,7 @@ class Site:
 			if dt == "COA AMB":
 				names = filters["batch_reference"][1]
 				return [
-					{"name": c["name"], "batch_reference": c["batch_reference"]}
+					{"name": c["name"], "batch_reference": c["batch_reference"], "overall_result": c["result"]}
 					for c in self.certs
 					if c["batch_reference"] in names
 					and c["workflow_state_1"] == filters["workflow_state_1"]
@@ -145,7 +149,7 @@ class TestTheThreeChecks(unittest.TestCase):
 		site = released_lot(Site(), state="Approved", docstatus=0)
 		with self.assertRaises(Refused) as caught:
 			site.run(Doc(rows=[row("B-L")]))
-		self.assertIn("check 2 (a COA AMB of the lot is Certificate Shared): no COA AMB of lot record L", str(caught.exception))
+		self.assertIn("check 2 (a COA AMB of the lot is Certificate Shared): the COA AMB of lot record L, the nearest record with a certificate, is not Certificate Shared with result Pass: COA AMB COA-1 (Approved, Pass)", str(caught.exception))
 
 	def test_a_cancelled_certificate_does_not_count(self):
 		site = released_lot(Site(), docstatus=2)
@@ -171,6 +175,34 @@ class TestTheThreeChecks(unittest.TestCase):
 
 
 class TestTheWalkUp(unittest.TestCase):
+	def test_the_walk_up_holds_on_a_site_without_status_source(self):
+		"""Review finding 1: the sandbox's Batch AMB has parent_batch_amb but no status_source."""
+		site = Site(amb_fields=("parent_batch_amb",)).lot("L").lot("SUB", parent="L").lot("C", parent="SUB")
+		site.batch("B-C", "C").cert("COA-1", "L")
+		out = site.run(Doc(rows=[row("B-C")]))
+		self.assertEqual((out["judged"], out["refused"]), (True, []))
+		site.lots["SUB"]["parent_batch_amb"] = "C"  # a loop ends the walk
+		site.lots["C"]["parent_batch_amb"] = "SUB"
+		with self.assertRaises(Refused):
+			site.run(Doc(rows=[row("B-C")]))
+
+	def test_a_shared_fail_certificate_does_not_count(self):
+		"""Review finding 2."""
+		site = released_lot(Site(), result="Fail")
+		with self.assertRaises(Refused) as caught:
+			site.run(Doc(rows=[row("B-L")]))
+		self.assertIn("is not Certificate Shared with result Pass: COA AMB COA-1 (Certificate Shared, Fail)", str(caught.exception))
+
+	def test_the_nearest_record_with_a_certificate_decides(self):
+		"""Review finding 2: L has a shared Pass certificate, but SUB has its own, only Approved: SUB's decides."""
+		site = Site().lot("L").lot("SUB", parent="L").lot("C", parent="SUB").batch("B-C", "C")
+		site.cert("COA-L", "L").cert("COA-SUB", "SUB", state="Approved", docstatus=0)
+		with self.assertRaises(Refused) as caught:
+			site.run(Doc(rows=[row("B-C")]))
+		self.assertIn("the COA AMB of lot record SUB, the nearest record with a certificate", str(caught.exception))
+		site.certs[1].update(workflow_state_1="Certificate Shared", docstatus=1)
+		self.assertEqual(site.run(Doc(rows=[row("B-C")]))["refused"], [])
+
 	def test_a_certificate_on_the_lot_covers_a_container_two_levels_down(self):
 		site = Site().lot("L").lot("SUB", parent="L").lot("C", parent="SUB").batch("B-C", "C").cert("COA-1", "L")
 		out = site.run(Doc(rows=[row("B-C")]))
@@ -204,6 +236,15 @@ class TestFailClosed(unittest.TestCase):
 		self.assertIn("row 1 of items: item IT, no lot named", str(caught.exception))
 		out = Site().run(Doc(rows=[row(None, item="PLAIN")]))
 		self.assertEqual((out["judged"], out["refused"]), (True, []))
+
+	def test_a_packed_row_without_a_warehouse_takes_its_parent_rows(self):
+		"""Review finding 7: in the override record."""
+		site = Site(roles=("QC Hold Override",)).lot("L", status="Pending").batch("B-L", "L")
+		parent = dict(row(None, item="BUNDLE"), name="ROW-1", warehouse="Finished")
+		packed = dict(row("B-L"), warehouse=None, parent_detail_docname="ROW-1")
+		doc = Doc(rows=[parent], packed=[packed])
+		site.run(doc, "on_submit")
+		self.assertIn("from Finished", doc.add_comment.call_args[0][1])
 
 	def test_the_rows_of_a_product_bundle_are_judged(self):
 		site = released_lot(Site())

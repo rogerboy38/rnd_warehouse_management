@@ -6,12 +6,15 @@ one of three checks, each with its own message:
   1. the lot is RELEASED: its Batch AMB `quality_status` is Passed and no record on the way up `parent_batch_amb` is
      on a hand hold ("Hold action", decision 323; loop guard as in the QC hold gate). This is the QC hold gate's own
      verdict (`qc_hold_gate.batch_verdict`), reused as it is;
-  2. a COA AMB of the lot is in state Certificate Shared (submitted, docstatus 1). "Of the lot" walks up (decision
-     297): a certificate on a lot covers its sub-lots and containers, so a certificate naming the row's record or any
-     record above it on the same walk counts;
+  2. a COA AMB of the lot is in state Certificate Shared (submitted, docstatus 1) with result Pass. "Of the lot"
+     walks up (decision 297): a certificate on a lot covers its sub-lots and containers. The certificate that counts
+     is that of the NEAREST record on the way up that has a standing certificate (Approved, or Certificate Shared),
+     as amb_w_spc's write-down leaves a record with its own certificate alone with everything below it (TASKS-406
+     review, finding 2; for ruling): a shared Pass certificate further up does not cover a sub-lot whose own
+     certificate is only Approved, nor does a shared Fail certificate count;
   3. the document's customer is on that certificate's customers list (`custom_coa_customers`, rows of Customer
-     Item, field `customer`). When several shared certificates stand on the walk, one that lists the customer is
-     enough (for ruling).
+     Item, field `customer`). When several shared Pass certificates stand on that record, one that lists the
+     customer is enough (for ruling).
 
 Rows judged: every row of `items` and of `packed_items` (the stock rows of a product bundle; for ruling) that names a
 lot (its `batch_no`, or the batches of its Serial and Batch Bundle). As in the QC hold gate (decision 69), it fails
@@ -68,25 +71,45 @@ def ships_stock(doc):
 
 
 def _chain(amb, cache):
-	"""The names on the walk up from `amb`, `amb` first (the QC hold gate's walk; it has already passed check 1)."""
-	if not gate._amb_fields(cache)[0]:
+	"""The names on the walk up from `amb`, `amb` first. With `status_source` the QC hold gate's walk (it has already
+	passed check 1); without it (a site whose Batch AMB has no hand hold) but with `parent_batch_amb`, its own walk
+	of that field alone, with the same loop guard (TASKS-406 review, finding 1); with neither, the one record."""
+	has_source, has_parent = gate._amb_fields(cache)
+	if has_source:
+		rows, _held, _missing = gate.walk_up(amb, cache)
+		return list(rows) or [amb]
+	if not has_parent:
 		return [amb]
-	rows, _held, _missing = gate.walk_up(amb, cache)
-	return list(rows) or [amb]
+	names, name = [], amb
+	while name and name not in names:
+		names.append(name)
+		name = frappe.db.get_value("Batch AMB", name, gate.PARENT_FIELD)
+	return names
 
 
-def shared_certificates(names):
-	"""[(name, batch_reference)] of COA AMB in Certificate Shared (docstatus 1) naming one of `names`."""
+APPROVED = "Approved"
+PASS = "Pass"
+STANDING_STATES = ((APPROVED, 0), (SHARED, 1))  # amb_w_tds `standing_certificates`: what still stands for a record
+
+
+def governing_certificates(names):
+	"""(record, [certificate rows]) of the NEAREST record of `names` (in walk order) named by a standing COA AMB
+	(Approved at docstatus 0, or Certificate Shared at docstatus 1); (None, []) when none is; None when COA AMB is
+	not installed. Each row: name, batch_reference, state, docstatus, overall_result."""
 	if not frappe.db.exists("DocType", CERTIFICATE):
 		return None
-	return [
-		(r["name"], r["batch_reference"])
+	by_record = {}
+	for state, docstatus in STANDING_STATES:
 		for r in frappe.get_all(
 			CERTIFICATE,
-			filters={"batch_reference": ["in", list(names)], CERTIFICATE_STATE_FIELD: SHARED, "docstatus": 1},
-			fields=["name", "batch_reference"],
-		)
-	]
+			filters={"batch_reference": ["in", list(names)], CERTIFICATE_STATE_FIELD: state, "docstatus": docstatus},
+			fields=["name", "batch_reference", "overall_result"],
+		):
+			by_record.setdefault(r["batch_reference"], []).append(dict(r, state=state, docstatus=docstatus))
+	for name in names:
+		if name in by_record:
+			return name, by_record[name]
+	return None, []
 
 
 def listed_customers(certificate):
@@ -111,23 +134,37 @@ def lot_verdict(batch, customer, cache):
 	if not ok:
 		return 1, why, status, amb
 	names = _chain(amb, cache)
-	certificates = shared_certificates(names)
-	if certificates is None:
+	governing = governing_certificates(names)
+	if governing is None:
 		return 2, _("COA AMB is not installed"), "no COA AMB", amb
-	if not certificates:
+	record, standing = governing
+	if not record:
 		return (
 			2,
 			_("no COA AMB of lot record {0} or of a record above it is {1}").format(amb, SHARED),
 			"no shared certificate",
 			amb,
 		)
-	for name, _reference in certificates:
+	certificates = [c["name"] for c in standing if c["state"] == SHARED and c.get("overall_result") == PASS]
+	if not certificates:
+		return (
+			2,
+			_("the COA AMB of lot record {0}, the nearest record with a certificate, is not {1} with result {2}: {3}").format(
+				record,
+				SHARED,
+				PASS,
+				", ".join(f"{CERTIFICATE} {c['name']} ({c['state']}, {c.get('overall_result') or '-'})" for c in standing),
+			),
+			"no shared Pass certificate",
+			amb,
+		)
+	for name in certificates:
 		if customer and customer in listed_customers(name):
 			return None, "", status, amb
 	return (
 		3,
 		_("customer {0} is not on the customers list of {1}").format(
-			customer or _("(none)"), ", ".join(f"{CERTIFICATE} {n}" for n, _r in certificates)
+			customer or _("(none)"), ", ".join(f"{CERTIFICATE} {n}" for n in certificates)
 		),
 		"customer not listed",
 		amb,
@@ -139,9 +176,11 @@ def refusals(doc):
 	row, the Batch, the record and the check)."""
 	customer = doc.get("customer")
 	cache, out, seen = {}, [], {}
+	# a packed row with no warehouse posts from its parent row's (ERPNext `get_item_list`; review finding 7)
+	parent_wh = {r.get("name"): r.get("warehouse") for r in doc.get("items") or []}
 	for table in ROW_TABLES:
 		for row in doc.get(table) or []:
-			wh = row.get("warehouse")
+			wh = row.get("warehouse") or parent_wh.get(row.get("parent_detail_docname"))
 			where = _("row {0} of {1}").format(row.get("idx") or "?", table)
 			batches = gate.row_batches(row)
 			if not batches:
