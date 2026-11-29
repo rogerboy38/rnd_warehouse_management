@@ -8,10 +8,12 @@ one of three checks, each with its own message:
      verdict (`qc_hold_gate.batch_verdict`), reused as it is;
   2. a COA AMB of the lot is in state Certificate Shared (submitted, docstatus 1) with result Pass. "Of the lot"
      walks up (decision 297): a certificate on a lot covers its sub-lots and containers. The certificate that counts
-     is that of the NEAREST record on the way up that has a standing certificate (Approved, or Certificate Shared),
-     as amb_w_spc's write-down leaves a record with its own certificate alone with everything below it (TASKS-406
-     review, finding 2; for ruling): a shared Pass certificate further up does not cover a sub-lot whose own
-     certificate is only Approved, nor does a shared Fail certificate count;
+     is that of the NEAREST record on the way up that has a certificate IN FORCE (decision 388), and a certificate is
+     in force only as the certificates app itself decides for a release (decision 395): its
+     `amb_w_tds.certificate_rules.standing_certificates`, called late-bound (state, docstatus, a result that maps to
+     a lot status, and the two-person record: approved by a recorded person other than its recorded filler). A
+     certificate shared before that record existed does not count. Where amb_w_tds is not installed, check 2
+     refuses;
   3. the document's customer is on that certificate's customers list (`custom_coa_customers`, rows of Customer
      Item, field `customer`). When several shared Pass certificates stand on that record, one that lists the
      customer is enough (for ruling).
@@ -87,28 +89,45 @@ def _chain(amb, cache):
 	return names
 
 
-APPROVED = "Approved"
 PASS = "Pass"
-STANDING_STATES = ((APPROVED, 0), (SHARED, 1))  # amb_w_tds `standing_certificates`: what still stands for a record
+TDS_APP = "amb_w_tds"
+# decision 395: the certificates app's own rule for a certificate in force (amb_w_tds/certificate_rules.py,
+# `standing_certificates(lot, doctype, name)`: "EVERY other certificate of the same lot record that still stands";
+# with doctype and name None, every one). Looked up when called, never imported at module load: this app installs
+# without amb_w_tds, and check 2 then refuses.
+STANDING_RULE = "amb_w_tds.certificate_rules.standing_certificates"
+
+
+def _standing_rule():
+	"""The certificates app's rule, or None when that app is not installed or does not provide it."""
+	if TDS_APP not in frappe.get_installed_apps():
+		return None
+	try:
+		return frappe.get_attr(STANDING_RULE)
+	except (ImportError, AttributeError):
+		return None
 
 
 def governing_certificates(names):
-	"""(record, [certificate rows]) of the NEAREST record of `names` (in walk order) named by a standing COA AMB
-	(Approved at docstatus 0, or Certificate Shared at docstatus 1); (None, []) when none is; None when COA AMB is
-	not installed. Each row: name, batch_reference, state, docstatus, overall_result."""
-	if not frappe.db.exists("DocType", CERTIFICATE):
+	"""(record, [certificate rows]) of the NEAREST record of `names` (in walk order) with a certificate in force, by
+	the certificates app's own rule (decision 395); (None, []) when none is; None when that rule cannot be reached.
+	Each row: {"doctype", "name", "result", "state", "docstatus"}; the state and docstatus of a COA AMB are read
+	here, for check 2."""
+	rule = _standing_rule()
+	if rule is None:
 		return None
-	by_record = {}
-	for state, docstatus in STANDING_STATES:
-		for r in frappe.get_all(
-			CERTIFICATE,
-			filters={"batch_reference": ["in", list(names)], CERTIFICATE_STATE_FIELD: state, "docstatus": docstatus},
-			fields=["name", "batch_reference", "overall_result"],
-		):
-			by_record.setdefault(r["batch_reference"], []).append(dict(r, state=state, docstatus=docstatus))
 	for name in names:
-		if name in by_record:
-			return name, by_record[name]
+		standing = rule(name, None, None)
+		if not standing:
+			continue
+		rows = []
+		for c in standing:
+			state, docstatus = None, None
+			if c.get("doctype") == CERTIFICATE:
+				got = frappe.db.get_value(CERTIFICATE, c["name"], [CERTIFICATE_STATE_FIELD, "docstatus"], as_dict=True) or {}
+				state, docstatus = got.get(CERTIFICATE_STATE_FIELD), got.get("docstatus")
+			rows.append(dict(c, state=state, docstatus=docstatus))
+		return name, rows
 	return None, []
 
 
@@ -136,16 +155,23 @@ def lot_verdict(batch, customer, cache):
 	names = _chain(amb, cache)
 	governing = governing_certificates(names)
 	if governing is None:
-		return 2, _("COA AMB is not installed"), "no COA AMB", amb
+		return 2, _("the certificates app (amb_w_tds) is not installed: no certificate can be judged"), "no certificates app", amb
 	record, standing = governing
 	if not record:
 		return (
 			2,
-			_("no COA AMB of lot record {0} or of a record above it is {1}").format(amb, SHARED),
+			_("no certificate of lot record {0} or of a record above it is in force (a {1} COA AMB, approved by a person other than the one who filled it)").format(amb, SHARED),
 			"no shared certificate",
 			amb,
 		)
-	certificates = [c["name"] for c in standing if c["state"] == SHARED and c.get("overall_result") == PASS]
+	certificates = [
+		c["name"]
+		for c in standing
+		if c.get("doctype") == CERTIFICATE
+		and c.get("state") == SHARED
+		and int(c.get("docstatus") or 0) == 1
+		and c.get("result") == PASS
+	]
 	if not certificates:
 		return (
 			2,
@@ -153,7 +179,7 @@ def lot_verdict(batch, customer, cache):
 				record,
 				SHARED,
 				PASS,
-				", ".join(f"{CERTIFICATE} {c['name']} ({c['state']}, {c.get('overall_result') or '-'})" for c in standing),
+				", ".join(f"{c.get('doctype')} {c['name']} ({c.get('state') or '-'}, {c.get('result') or '-'})" for c in standing),
 			),
 			"no shared Pass certificate",
 			amb,
@@ -235,12 +261,16 @@ def check_shipping(doc, method=None):
 		gate._record(doc, "submit", bad, method)
 		result["overridden"] = True
 		return result
-	lines = "\n".join(f"- {label}: {why}" for label, _w, why, _s, _q in bad)
+	# TASKS-414 A.3: the desk dialog renders the message as HTML, where "\n" is no line break: one failing lot per
+	# line as an HTML list, each line escaped (a Batch or record name is data)
+	esc = frappe.utils.escape_html
+	lines = "".join(f"<li>{esc(label)}: {esc(why)}</li>" for label, _w, why, _s, _q in bad)
 	frappe.throw(
-		_(
-			"This {0} ships lots that are not released for shipping. A lot ships only when it is released, a COA AMB of it is Certificate Shared, and the customer is on that certificate's customers list:"
-		).format(_(doc.get("doctype") or "document"))
-		+ "\n"
-		+ lines,
+		esc(
+			_(
+				"This {0} ships lots that are not released for shipping. A lot ships only when it is released, a COA AMB of it is Certificate Shared, and the customer is on that certificate's customers list:"
+			).format(_(doc.get("doctype") or "document"))
+		)
+		+ f"<ul>{lines}</ul>",
 		title=_("Shipping check"),
 	)

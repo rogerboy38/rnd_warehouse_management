@@ -44,10 +44,11 @@ def row(batch=None, item="IT", qty=5, idx=1, warehouse="Stores", bundle=None):
 class Site:
 	"""The sandbox's data, in memory: Batch -> Batch AMB, Batch AMB records, COA AMB certificates, customers."""
 
-	def __init__(self, switch=1, roles=("Sales User",), batch_items=("IT",), coa_installed=True, amb_fields=None):
+	def __init__(self, switch=1, roles=("Sales User",), batch_items=("IT",), coa_installed=True, amb_fields=None, rule=None):
 		self.amb_of, self.lots, self.certs, self.customers = {}, {}, [], {}
 		self.switch, self.roles, self.batch_items, self.coa_installed = switch, roles, batch_items, coa_installed
 		self.amb_fields = ("status_source", "parent_batch_amb") if amb_fields is None else amb_fields
+		self.rule = rule  # None: the stand-in below; else a callable (the certificates app's real rule, cross-app)
 
 	def lot(self, name, status="Passed", parent=None, source=None):
 		self.lots[name] = {"quality_status": status, "parent_batch_amb": parent, "status_source": source}
@@ -57,9 +58,11 @@ class Site:
 		self.amb_of[batch] = amb
 		return self
 
-	def cert(self, name, lot, state="Certificate Shared", docstatus=1, customers=(CUSTOMER,), result="Pass"):
+	def cert(self, name, lot, state="Certificate Shared", docstatus=1, customers=(CUSTOMER,), result="Pass",
+			filled_by="filler-a", approved_by="approver-b"):
 		self.certs.append(
-			{"name": name, "batch_reference": lot, "workflow_state_1": state, "docstatus": docstatus, "result": result}
+			{"name": name, "batch_reference": lot, "workflow_state_1": state, "docstatus": docstatus, "result": result,
+				"filled_by": filled_by, "approved_by": approved_by}
 		)
 		self.customers[name] = list(customers)
 		return self
@@ -79,12 +82,18 @@ class Site:
 
 		f.get_meta.side_effect = get_meta
 		f.db.exists.side_effect = lambda dt, name=None: name != "COA AMB" or self.coa_installed
+		f.get_installed_apps.return_value = ["frappe", "erpnext"] + (["amb_w_tds"] if self.coa_installed else [])
+		f.get_attr.side_effect = lambda path: (self.rule or self.standing) if path == s.STANDING_RULE else None
+		f.utils.escape_html = lambda text: text
 
 		def get_value(dt, name, field=None, as_dict=False):
 			if dt == "Batch":
 				return self.amb_of.get(name)
 			if dt == "Item":
 				return 1 if name in self.batch_items else 0
+			if dt == "COA AMB":
+				(c,) = [c for c in self.certs if c["name"] == name]
+				return {"workflow_state_1": c["workflow_state_1"], "docstatus": c["docstatus"]}
 			if dt == "Batch AMB":
 				rec = self.lots.get(name)
 				if rec is None:
@@ -100,15 +109,17 @@ class Site:
 		def get_all(dt, filters=None, fields=None, **k):
 			if dt == "Serial and Batch Entry":
 				return []
-			if dt == "COA AMB":
-				names = filters["batch_reference"][1]
+			if dt == "COA AMB":  # the shape the certificates app's real rule asks for (cross-app tests)
 				return [
-					{"name": c["name"], "batch_reference": c["batch_reference"], "overall_result": c["result"]}
+					{"name": c["name"], "overall_result": c["result"], "approval_date": None, "modified": None,
+						"approved_by": c["approved_by"], "filled_by": c["filled_by"]}
 					for c in self.certs
-					if c["batch_reference"] in names
+					if c["batch_reference"] == filters["batch_reference"]
 					and c["workflow_state_1"] == filters["workflow_state_1"]
 					and c["docstatus"] == filters["docstatus"]
 				]
+			if dt == "COA AMB2":
+				return []
 			if dt == "Customer Item":
 				assert filters["parentfield"] == "custom_coa_customers" and filters["parenttype"] == "COA AMB"
 				return [{"customer": c} for c in self.customers.get(filters["parent"], [])]
@@ -116,6 +127,21 @@ class Site:
 
 		f.get_all.side_effect = get_all
 		return f
+
+	def standing(self, lot, doctype, name):
+		"""The stand-in for amb_w_tds `standing_certificates` (decision 395): COA AMB Approved at docstatus 0 or
+		Certificate Shared at docstatus 1, a result that maps to a lot status, approved by a recorded person other
+		than its recorded filler. TestTheRealRuleAgrees fails when this and the real rule differ."""
+		out = []
+		for c in self.certs:
+			if c["batch_reference"] != lot or (c["workflow_state_1"], c["docstatus"]) not in (("Approved", 0), ("Certificate Shared", 1)):
+				continue
+			if c["result"] not in ("Pass", "Fail", "Partial"):
+				continue
+			if not (c["approved_by"] and c["filled_by"] and c["approved_by"] != c["filled_by"]):
+				continue
+			out.append({"doctype": "COA AMB", "name": c["name"], "result": c["result"]})
+		return out
 
 	def run(self, doc, method="before_validate"):
 		f = self.frappe()
@@ -172,6 +198,144 @@ class TestTheThreeChecks(unittest.TestCase):
 	def test_one_of_several_shared_certificates_listing_the_customer_is_enough(self):
 		site = released_lot(Site(), customers=("CUST-B",)).cert("COA-2", "L", customers=(CUSTOMER,))
 		self.assertEqual(site.run(Doc(rows=[row("B-L")]))["refused"], [])
+
+
+class TestDecision395(unittest.TestCase):
+	"""A certificate counts only if the certificates app's own rule would count it for a release."""
+
+	def test_a_shared_certificate_with_no_filler_recorded_does_not_satisfy_check_2(self):
+		site = released_lot(Site(), filled_by=None)
+		with self.assertRaises(Refused) as caught:
+			site.run(Doc(rows=[row("B-L")]))
+		self.assertIn("check 2 (a COA AMB of the lot is Certificate Shared): no certificate of lot record L or of a record above it is in force", str(caught.exception))
+
+	def test_a_certificate_approved_by_its_own_filler_does_not_count(self):
+		site = released_lot(Site(), filled_by="same-c", approved_by="same-c")
+		with self.assertRaises(Refused) as caught:
+			site.run(Doc(rows=[row("B-L")]))
+		self.assertIn("check 2", str(caught.exception))
+
+	def test_a_certificate_not_in_force_on_a_nearer_record_does_not_hide_the_one_above(self):
+		"""The nearest record WITH A CERTIFICATE IN FORCE decides: a sub-lot's certificate with no filler recorded
+		is not in force, so the lot's shared one decides."""
+		site = Site().lot("L").lot("SUB", parent="L").lot("C", parent="SUB").batch("B-C", "C")
+		site.cert("COA-L", "L").cert("COA-SUB", "SUB", filled_by=None)
+		self.assertEqual(site.run(Doc(rows=[row("B-C")]))["refused"], [])
+
+	def test_the_rule_is_looked_up_late_and_called_with_the_record_only(self):
+		calls = []
+		site = released_lot(Site())
+		site.rule = lambda lot, doctype, name: calls.append((lot, doctype, name)) or site.standing(lot, doctype, name)
+		site.run(Doc(rows=[row("B-L")]))
+		self.assertEqual(calls, [("L", None, None)])
+		import inspect
+
+		self.assertNotIn("import amb_w_tds", inspect.getsource(s))  # never imported at module load
+
+
+class TestTheMessage(unittest.TestCase):
+	def test_one_failing_lot_per_line_as_an_html_list_each_line_escaped(self):
+		site = Site().lot("L", status="Pending").lot("M", status="Failed").batch("B-L", "L").batch("B-M", "M")
+		escaped = []
+		f = site.frappe()
+		f.utils.escape_html = lambda text: escaped.append(text) or text.replace("<", "&lt;")
+		with mock.patch.object(s, "frappe", f), mock.patch.object(g, "frappe", f), \
+			mock.patch.object(s, "_", lambda x: x), mock.patch.object(g, "_", lambda x: x):
+			with self.assertRaises(Refused) as caught:
+				s.check_shipping(Doc(rows=[row("B-L"), row("B-M", idx=2)]), "before_validate")
+		text = str(caught.exception)
+		self.assertEqual(text.count("<li>"), 2)
+		self.assertIn("<ul><li>row 1 of items: Batch B-L, lot record L: check 1", text)
+		self.assertIn("</li><li>row 2 of items: Batch B-M, lot record M: check 1", text)
+		self.assertNotIn("\n", text)
+		self.assertEqual(len(escaped), 5)  # the heading and both halves of each line
+
+
+class TestHooksHaveNoDuplicateKey(unittest.TestCase):
+	def test_no_dict_literal_in_hooks_py_repeats_a_key(self):
+		"""A repeated key in a dict literal is dropped silently (the last one wins): a second "Delivery Note" in
+		doc_events would unhook the first, and the wiring test above would still pass."""
+		import ast
+
+		path = os.path.join(ROOT, "rnd_warehouse_management", "hooks.py")
+		with open(path, encoding="utf-8") as fh:
+			tree = ast.parse(fh.read())
+		repeated = []
+		for node in ast.walk(tree):
+			if isinstance(node, ast.Dict):
+				keys = [k.value for k in node.keys if isinstance(k, ast.Constant)]
+				repeated += sorted({k for k in keys if keys.count(k) > 1})
+		self.assertEqual(repeated, [])
+
+	def test_the_check_catches_a_repeat(self):
+		import ast
+
+		tree = ast.parse('doc_events = {"Delivery Note": {}, "Stock Entry": {}, "Delivery Note": {}}')
+		(d,) = [n for n in ast.walk(tree) if isinstance(n, ast.Dict) and n.keys]
+		keys = [k.value for k in d.keys]
+		self.assertEqual(sorted({k for k in keys if keys.count(k) > 1}), ["Delivery Note"])
+
+
+class TestTheRealRuleAgrees(unittest.TestCase):
+	"""Cross-app: the certificates app's real `standing_certificates` (from its clone or an installed bench) on the
+	same in-memory data, against the stand-in. Skipped where amb_w_tds cannot be imported."""
+
+	@classmethod
+	def setUpClass(cls):
+		for path in (os.environ.get("AMB_W_TDS_PATH"), os.path.join(ROOT, "..", "tds")):
+			if path and os.path.isdir(path) and path not in sys.path:
+				sys.path.insert(0, os.path.abspath(path))
+		try:
+			cls.rules = importlib.import_module("amb_w_tds.certificate_rules")
+		except Exception as e:  # noqa: BLE001
+			raise unittest.SkipTest(f"amb_w_tds not importable here: {e}")
+
+	CASES = (
+		dict(),
+		dict(filled_by=None),
+		dict(approved_by=None),
+		dict(filled_by="same-c", approved_by="same-c"),
+		dict(state="Approved", docstatus=0),
+		dict(state="Certificate Shared", docstatus=2),
+		dict(state="Draft", docstatus=0),
+		dict(result="Fail"),
+		dict(result=""),
+	)
+
+	def real(self, site):
+		f = site.frappe()
+		with mock.patch.object(self.rules, "frappe", f):
+			return lambda lot, doctype, name: self.rules.standing_certificates(lot, doctype, name)
+
+	def test_the_stand_in_and_the_real_rule_give_the_same_certificates(self):
+		for case in self.CASES:
+			with self.subTest(case=case):
+				site = Site().lot("L").batch("B-L", "L").cert("COA-1", "L", **case)
+				f = site.frappe()
+				with mock.patch.object(self.rules, "frappe", f):
+					real = self.rules.standing_certificates("L", None, None)
+				self.assertEqual(
+					[(c["doctype"], c["name"], c["result"]) for c in real],
+					[(c["doctype"], c["name"], c["result"]) for c in site.standing("L", None, None)],
+				)
+
+	def test_the_check_with_the_real_rule(self):
+		f_holder = {}
+		for case, refused in ((dict(), False), (dict(filled_by=None), True)):
+			with self.subTest(case=case):
+				site = Site().lot("L").batch("B-L", "L").cert("COA-1", "L", **case)
+				f = site.frappe()
+				site.rule = lambda lot, doctype, name, f=f: self._call(f, lot, doctype, name)
+				f_holder["f"] = f
+				if refused:
+					with self.assertRaises(Refused):
+						site.run(Doc(rows=[row("B-L")]))
+				else:
+					self.assertEqual(site.run(Doc(rows=[row("B-L")]))["refused"], [])
+
+	def _call(self, f, lot, doctype, name):
+		with mock.patch.object(self.rules, "frappe", f):
+			return self.rules.standing_certificates(lot, doctype, name)
 
 
 class TestTheWalkUp(unittest.TestCase):
