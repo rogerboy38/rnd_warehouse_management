@@ -46,6 +46,8 @@ from rnd_warehouse_management.rnd_warehouse_management import qc_hold_gate as ga
 SWITCH = "amb_shipping_check"
 CERTIFICATE = "COA AMB"
 CERTIFICATE_STATE_FIELD = "workflow_state_1"
+# the workflow state field of each certificate type (amb_w_tds certificate_rules.STATE_FIELD), read for the message
+STATE_FIELDS = {CERTIFICATE: CERTIFICATE_STATE_FIELD, "COA AMB2": "workflow_state"}
 SHARED = "Certificate Shared"
 CUSTOMERS_TABLE = "custom_coa_customers"
 CUSTOMER_ROW = "Customer Item"
@@ -123,9 +125,10 @@ def governing_certificates(names):
 		rows = []
 		for c in standing:
 			state, docstatus = None, None
-			if c.get("doctype") == CERTIFICATE:
-				got = frappe.db.get_value(CERTIFICATE, c["name"], [CERTIFICATE_STATE_FIELD, "docstatus"], as_dict=True) or {}
-				state, docstatus = got.get(CERTIFICATE_STATE_FIELD), got.get("docstatus")
+			field = STATE_FIELDS.get(c.get("doctype"))
+			if field:
+				got = frappe.db.get_value(c["doctype"], c["name"], [field, "docstatus"], as_dict=True) or {}
+				state, docstatus = got.get(field), got.get("docstatus")
 			rows.append(dict(c, state=state, docstatus=docstatus))
 		return name, rows
 	return None, []
@@ -175,7 +178,9 @@ def lot_verdict(batch, customer, cache):
 	if not certificates:
 		return (
 			2,
-			_("the COA AMB of lot record {0}, the nearest record with a certificate, is not {1} with result {2}: {3}").format(
+			_(
+				"the certificate in force on lot record {0}, the nearest record with one, is not a {1} COA AMB with result {2}: {3}"
+			).format(
 				record,
 				SHARED,
 				PASS,

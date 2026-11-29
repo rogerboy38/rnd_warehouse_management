@@ -104,6 +104,9 @@ class Site:
 			if dt == "COA AMB":
 				(c,) = [c for c in self.certs if c["name"] == name]
 				return {"workflow_state_1": c["workflow_state_1"], "docstatus": c["docstatus"]}
+			if dt == "COA AMB2":  # its own state field, for the check-2 message
+				(c,) = [c for c in self.certs2 if c["name"] == name]
+				return {"workflow_state": c["workflow_state"], "docstatus": c["docstatus"]}
 			if dt == "Batch AMB":
 				rec = self.lots.get(name)
 				if rec is None:
@@ -202,7 +205,7 @@ class TestTheThreeChecks(unittest.TestCase):
 		site = released_lot(Site(), state="Approved", docstatus=0)
 		with self.assertRaises(Refused) as caught:
 			site.run(Doc(rows=[row("B-L")]))
-		self.assertIn("check 2 (a COA AMB of the lot is Certificate Shared): the COA AMB of lot record L, the nearest record with a certificate, is not Certificate Shared with result Pass: COA AMB COA-1 (Approved, Pass)", str(caught.exception))
+		self.assertIn("check 2 (a COA AMB of the lot is Certificate Shared): the certificate in force on lot record L, the nearest record with one, is not a Certificate Shared COA AMB with result Pass: COA AMB COA-1 (Approved, Pass)", str(caught.exception))
 
 	def test_a_cancelled_certificate_does_not_count(self):
 		site = released_lot(Site(), docstatus=2)
@@ -368,7 +371,7 @@ class TestTheRealRuleAgrees(unittest.TestCase):
 		site.rule = lambda lot, doctype, name: self._call(f, lot, doctype, name)
 		with self.assertRaises(Refused) as caught:
 			site.run(Doc(rows=[row("B-S")]))
-		self.assertIn("lot record SUB, the nearest record with a certificate", str(caught.exception))
+		self.assertIn("lot record SUB, the nearest record with one", str(caught.exception))
 		site.certs2[0]["filled_by"] = None  # not in force by the real rule: the lot's COA AMB decides
 		self.assertEqual(site.run(Doc(rows=[row("B-S")]))["refused"], [])
 
@@ -425,7 +428,7 @@ class TestTheWalkUp(unittest.TestCase):
 		site = released_lot(Site(), result="Fail")
 		with self.assertRaises(Refused) as caught:
 			site.run(Doc(rows=[row("B-L")]))
-		self.assertIn("is not Certificate Shared with result Pass: COA AMB COA-1 (Certificate Shared, Fail)", str(caught.exception))
+		self.assertIn("is not a Certificate Shared COA AMB with result Pass: COA AMB COA-1 (Certificate Shared, Fail)", str(caught.exception))
 
 	def test_the_nearest_record_with_a_certificate_decides(self):
 		"""Review finding 2: L has a shared Pass certificate, but SUB has its own, only Approved: SUB's decides."""
@@ -433,7 +436,7 @@ class TestTheWalkUp(unittest.TestCase):
 		site.cert("COA-L", "L").cert("COA-SUB", "SUB", state="Approved", docstatus=0)
 		with self.assertRaises(Refused) as caught:
 			site.run(Doc(rows=[row("B-C")]))
-		self.assertIn("the COA AMB of lot record SUB, the nearest record with a certificate", str(caught.exception))
+		self.assertIn("the certificate in force on lot record SUB, the nearest record with one", str(caught.exception))
 		site.certs[1].update(workflow_state_1="Certificate Shared", docstatus=1)
 		self.assertEqual(site.run(Doc(rows=[row("B-C")]))["refused"], [])
 
@@ -447,8 +450,8 @@ class TestTheWalkUp(unittest.TestCase):
 		with self.assertRaises(Refused) as caught:
 			site.run(Doc(rows=[row("B-C")]))
 		text = str(caught.exception)
-		self.assertIn("check 2 (a COA AMB of the lot is Certificate Shared): the COA AMB of lot record SUB, the nearest record with a certificate", text)
-		self.assertIn("COA AMB2 C2-SUB", text)
+		self.assertIn("check 2 (a COA AMB of the lot is Certificate Shared): the certificate in force on lot record SUB, the nearest record with one", text)
+		self.assertIn("COA AMB2 C2-SUB (Approved, Pass)", text)  # its own type and state, not "COA AMB" and "-"
 		# not in force (no filler recorded, a Draft, submitted): it does not hide the lot's shared certificate
 		for case in (dict(filled_by=None), dict(state="Draft"), dict(state="Approved", docstatus=1)):
 			with self.subTest(case=case):
