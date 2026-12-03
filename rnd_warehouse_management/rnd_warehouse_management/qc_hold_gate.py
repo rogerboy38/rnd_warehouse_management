@@ -213,35 +213,53 @@ def effective_rows(doc):
 	return out
 
 
-def repack_within(doc, rows):
-	"""The one warehouse a Repack keeps all its stock in, else None (TASKS-428 F.7): the entry's purpose is Repack,
-	every row's source and target, where set, is that same warehouse (a row with neither does not qualify), and the
-	entry both takes from it and puts into it. The split of a Container's cuñetes is such a Repack: the stock changes
-	Batch and stays where it is."""
-	if (doc.get("purpose") or doc.get("stock_entry_type")) != "Repack" or not rows:
-		return None
-	names, takes, puts = set(), False, False
-	for r in rows:
-		sides = [w for w in (r.get("s_warehouse"), r.get("t_warehouse")) if w]
-		if not sides:
-			return None
-		names.update(sides)
-		takes, puts = takes or bool(r.get("s_warehouse")), puts or bool(r.get("t_warehouse"))
-	return names.pop() if len(names) == 1 and takes and puts else None
+SPLIT_FLAG = "powder_split"  # amb_w_spc powder_lots.SPLIT_FLAG, read as a word; the lot app is not imported
+
+
+def split_flag(doc):
+	"""The lot app's split flag, read from `doc.flags` and nowhere else (TASKS-428 INTERFACES "Added after review").
+	Frappe never takes `flags` from a client: "flags" is in `frappe.model.base_document.RESERVED_KEYWORDS`, which
+	`BaseDocument.update` and `BaseDocument.set` skip (so `frappe.get_doc(<payload>)` and `doc.update(<payload>)` drop
+	it), and the REST API and `frappe.client.bulk_update` pop it from the payload. So only server code can set it. A key
+	"powder_split" sent as DATA lands on the document (`doc.get("powder_split")`), never in `flags`, and is not read."""
+	flags = getattr(doc, "flags", None)
+	return flags.get(SPLIT_FLAG) if flags is not None else None
+
+
+def split_repack(doc, rows, receiving=None):
+	"""True only for the lot app's split of a Container's cuñetes (TASKS-428 F.7, `powder_lots._repack`): the
+	entry carries `doc.flags.powder_split` (truthy, see `split_flag`), its purpose is Repack, and its rows are exactly
+	one source row (source Powder Receiving, no target) and one finished row (target Powder Receiving, no source),
+	Powder Receiving being the settings' `powder_receiving_warehouse` (`receiving`, read from the settings when not
+	given). Any other Repack (in another hold warehouse, in Receiving without the flag, with more rows) is not the
+	split and is judged like any other entry."""
+	if not split_flag(doc):
+		return False
+	if (doc.get("purpose") or doc.get("stock_entry_type")) != "Repack" or len(rows or []) != 2:
+		return False
+	if receiving is None:
+		from rnd_warehouse_management.rnd_warehouse_management import powder_receipt
+
+		receiving = powder_receipt.settings().get("powder_receiving_warehouse")
+	if not receiving:
+		return False
+	shapes = [(r.get("s_warehouse") or None, r.get("t_warehouse") or None) for r in rows]
+	return (receiving, None) in shapes and (None, receiving) in shapes
 
 
 def refusals(doc, reverse=False):
 	"""[(batch, warehouse, why, status, qty)] for every lot the entry takes out of a hold warehouse unjudged or not
 	Passed (`reverse`: as a cancel would). A submit is judged on the rows as validate_warehouse will leave them.
 
-	TASKS-428 F.7: a Repack whose every row's source and target is the same hold warehouse is not judged, in either
-	direction: the stock stays in hold (only its Batch changes), so nothing leaves the warehouse."""
+	TASKS-428 F.7: the lot app's split (`split_repack`: flagged by server code, one source row and one finished row,
+	both in Powder Receiving) is not judged, in either direction: the stock stays in Receiving, only its Batch
+	changes. Any other Repack is judged like any other entry, at submit and at cancel."""
 	if not frappe.get_meta("Warehouse").has_field(HOLD_FIELD):
 		return []
 	cache, amb_cache, out, seen = {}, {}, [], {}
 	rows = (doc.get("items") or []) if reverse else effective_rows(doc)
-	if repack_within(doc, rows):
-		return []  # nothing leaves the warehouse (in a warehouse without the flag no row is judged anyway)
+	if split_repack(doc, rows):
+		return []  # the split's stock stays in Powder Receiving
 	for row in rows:
 		if not row_leaves_hold(row, cache, reverse):
 			continue

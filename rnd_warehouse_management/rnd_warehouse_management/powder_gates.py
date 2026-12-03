@@ -9,7 +9,9 @@ fills the settings.
     only to the QC hold warehouse when the Container is "receivable" (an approved Receipt certificate with every
     check OK) or to Powder Rejected when it is "rejected" (one with a check Not OK). The receipt state is read from
     the certificates app (`amb_w_tds.receipt.receipt_states`, looked up when called); without it the row is refused.
-    Exempt: a Repack whose every row's source and target is Powder Receiving (F.7's split: the stock stays).
+    Exempt: ONLY F.7's split (`qc_hold_gate.split_repack`: `doc.flags.powder_split` set by the lot app's server
+    code, purpose Repack, exactly one source row and one finished row, both in Powder Receiving). Any other Repack,
+    in Receiving or elsewhere, is judged like any other entry.
   * G2, a row OUT of Powder Rejected: refused unless the user holds Quality Manager.
   * G3, a row out of the QC hold warehouse in a Material Transfer for Manufacture, Manufacture or Material
     Consumption for Manufacture of a Laboratory Work Order (powder_receipt.laboratory_pair): every Batch's lot must
@@ -140,8 +142,8 @@ def _g1(doc, rows, cfg, cache, out):
 	rcv = cfg.powder_receiving_warehouse
 	if not rcv:
 		return False
-	if gate.repack_within(doc, rows) == rcv:
-		return True  # F.7's split: every row stays in Powder Receiving
+	if gate.split_repack(doc, rows, rcv):
+		return True  # F.7's split (flagged by the lot app's server code): the stock stays in Powder Receiving
 	moves = []  # (container, target), in row order
 	for row in rows:
 		s, t = row.get("s_warehouse"), row.get("t_warehouse")

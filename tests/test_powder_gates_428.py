@@ -69,6 +69,11 @@ class Doc(dict):
 		self.flags = Flags(ignore_validate)
 		self.add_comment = mock.MagicMock()
 
+	def split(self, container="C2"):
+		"""The lot app's server code flags its split's Repack (powder_lots._repack)."""
+		self.flags[g.SPLIT_FLAG] = container
+		return self
+
 
 def row(s=None, t=None, batch=None, item=POWDER, qty=25, idx=1, bundle=None, finished=0):
 	return {
@@ -236,6 +241,25 @@ def run_gates(site, doc, method="before_submit"):
 			p.stop()
 
 
+def payload_document(payload):
+	"""A real Frappe 16.17.5 Document built from a client payload, with no site: only the child-table and
+	column set-up (which read the DocType's meta) are skipped. `BaseDocument.update` is the real one."""
+	from frappe.model.document import Document
+
+	class PayloadDoc(Document):
+		_table_fieldnames = ()
+
+		def init_child_tables(self):
+			pass
+
+		def init_valid_columns(self):
+			pass
+
+	doc = PayloadDoc(payload)
+	doc._action = "submit"
+	return doc
+
+
 class Case(unittest.TestCase):
 	def allowed(self, site, doc, gate, method="before_submit"):
 		v, refused = run_gates(site, doc, method)
@@ -333,16 +357,68 @@ class TestG1(Case):
 		self.allowed(s, Doc([row(STORES, QC6, "B-C1")]), "G1")
 		self.assertEqual(s.state_calls, [])
 
-	def test_the_split_repack_inside_receiving_is_exempt_and_only_it(self):
+	def test_the_flagged_split_repack_inside_receiving_is_exempt_and_only_it(self):
 		s = site_with_containers()
 		split = [row(RCV, None, "B-C2", idx=1), row(None, RCV, "B-C3", idx=2, finished=1)]
-		self.allowed(s, Doc(split, purpose="Repack"), "G1")
+		self.allowed(s, Doc(split, purpose="Repack").split(), "G1")
 		self.refused(
 			s,
-			Doc([row(RCV, None, "B-C2", idx=1), row(None, QC6, "B-C3", idx=2, finished=1)], purpose="Repack"),
+			Doc(
+				[row(RCV, None, "B-C2", idx=1), row(None, QC6, "B-C3", idx=2, finished=1)], purpose="Repack"
+			).split(),
 			"C2",
 		)
-		self.refused(s, Doc(split, purpose="Material Transfer"), "C2")
+		self.refused(s, Doc(split, purpose="Material Transfer").split(), "C2")
+		# more rows than one source row and one finished row: not the split
+		self.refused(
+			s, Doc([*split, row(RCV, None, "B-C1", idx=3)], purpose="Repack").split(), "Container C1"
+		)
+		self.refused(
+			s,
+			Doc([row(RCV, None, "B-C2", idx=1), row(RCV, None, "B-C1", idx=2)], purpose="Repack").split(),
+			"Container C2",
+		)
+
+	def test_review_2_a_repack_inside_receiving_without_the_flag_is_judged(self):
+		"""Review finding 2: Container C2's Batch (pending, or rejected) poured into receivable Container C1's Batch
+		inside Receiving; then C1's Batch could go to QC-006 under C1's certificate. Without the lot app's flag the
+		Repack is judged by G1 like any other entry: C2 cannot leave Receiving (its row has no target)."""
+		for state in (("pending", None), ("rejected", "RC-2")):
+			s = site_with_containers(states={"C1": ("receivable", "RC-1"), "C2": state})
+			pour = [row(RCV, None, "B-C2", idx=1), row(None, RCV, "B-C1", idx=2, finished=1)]
+			self.refused(s, Doc(pour, purpose="Repack"), "Container C2 cannot leave RCV")
+			self.allowed(s, Doc(pour, purpose="Repack").split(), "G1")  # the same rows as the lot app's split
+
+	def test_a_flag_sent_as_data_is_not_the_flag(self):
+		"""Only `doc.flags` counts. A key "powder_split" in the document's data (what a client can send) is not it;
+		and Frappe drops a "flags" key of a client payload (RESERVED_KEYWORDS), shown with a real Frappe Document."""
+		s = site_with_containers()
+		pour = [row(RCV, None, "B-C2", idx=1), row(None, RCV, "B-C1", idx=2, finished=1)]
+		self.refused(s, Doc(pour, purpose="Repack", powder_split="C2"), "Container C2")
+		doc = payload_document(
+			{
+				"doctype": "Stock Entry",
+				"purpose": "Repack",
+				"items": pour,
+				"flags": {g.SPLIT_FLAG: "C2"},
+				g.SPLIT_FLAG: "C2",
+			}
+		)
+		self.assertEqual(doc.get(g.SPLIT_FLAG), "C2")  # the data key is on the document ...
+		self.assertIsNone(g.split_flag(doc))  # ... the flag is not
+		self.refused(s, doc, "Container C2")
+		doc.update({"flags": {g.SPLIT_FLAG: "C2"}})
+		doc.set("flags", {g.SPLIT_FLAG: "C2"})
+		self.refused(s, doc, "Container C2")
+		doc.flags[g.SPLIT_FLAG] = "C2"  # what only server code can do
+		self.allowed(s, doc, "G1")
+
+	def test_an_empty_flag_or_no_receiving_in_settings_is_not_the_split(self):
+		s = site_with_containers()
+		split = [row(RCV, None, "B-C2", idx=1), row(None, RCV, "B-C3", idx=2, finished=1)]
+		self.refused(s, Doc(split, purpose="Repack").split(""), "Container C2")
+		self.assertFalse(g.split_repack(Doc(split, purpose="Repack").split(), split, ""))
+		self.assertFalse(g.split_repack(Doc(split, purpose="Repack").split(), split, QC6))
 
 	def test_header_warehouses_are_resolved_as_erpnext_will(self):
 		s = site_with_containers()
@@ -631,18 +707,18 @@ class TestWiring(Case):
 
 
 class TestQcHoldGateRepackExemption(unittest.TestCase):
-	"""F.7: the split's Repack stays in Powder Receiving; the QC hold gate must not refuse it, in either direction,
-	and must still refuse everything else."""
+	"""F.7: the lot app's flagged split stays in Powder Receiving; the QC hold gate does not refuse it. Any other
+	Repack (review finding 1) is judged like any other entry, at submit and at cancel."""
 
-	def gate(self, doc, method="before_validate", **kw):
-		s = site_with_containers()
+	def gate(self, doc, method="before_validate", site=None):
+		s = site or site_with_containers()
 		f, patches = patched(s)
 		for p in patches:
 			p.start()
 		try:
-			return g.check_qc_hold_release(doc, method), False
-		except Refused:
-			return None, True
+			return g.check_qc_hold_release(doc, method), None
+		except Refused as e:
+			return None, str(e)
 		finally:
 			for p in patches:
 				p.stop()
@@ -652,48 +728,89 @@ class TestQcHoldGateRepackExemption(unittest.TestCase):
 	)
 
 	def test_the_split_is_not_judged_on_submit_or_cancel(self):
-		v, refused = self.gate(Doc(self.SPLIT(), purpose="Repack"))
-		self.assertFalse(refused)
+		v, refused = self.gate(Doc(self.SPLIT(), purpose="Repack").split())
+		self.assertIsNone(refused)
 		self.assertEqual(v["refused"], [])
-		v, refused = self.gate(Doc(self.SPLIT(), purpose="Repack", action="cancel"), "before_cancel")
-		self.assertFalse(refused)
+		v, refused = self.gate(Doc(self.SPLIT(), purpose="Repack", action="cancel").split(), "before_cancel")
+		self.assertIsNone(refused)
+		self.assertEqual(v["refused"], [])
 
-	def test_the_same_rows_are_refused_when_anything_else_changes(self):
-		self.assertTrue(self.gate(Doc(self.SPLIT(), purpose="Material Transfer"))[1])
+	def test_the_same_rows_without_the_flag_are_judged_on_submit_and_cancel(self):
+		self.assertIn("B-C2", self.gate(Doc(self.SPLIT(), purpose="Repack"))[1])
+		# cancelling takes the new Batch B-C3 (Pending) out of Receiving again
+		self.assertIn(
+			"B-C3", self.gate(Doc(self.SPLIT(), purpose="Repack", action="cancel"), "before_cancel")[1]
+		)
+
+	def test_review_1_a_repack_in_qc006_is_judged_with_or_without_the_flag(self):
+		"""Review finding 1: in QC-006 a Repack puts a Failed lot's Batch into a Passed lot's Batch; the Failed stock
+		would then leave QC-006 as Passed. Refused as at the base (d330fd5), the flag or not; and the cancel of a
+		Repack that put a Failed lot's Batch into QC-006 is refused too."""
+		s = site_with_containers()
+		s.lots["C1"]["quality_status"] = "Failed"
+		s.lots["C2"]["quality_status"] = "Passed"
+		bad_into_good = [row(QC6, None, "B-C1", idx=1), row(None, QC6, "B-C2", idx=2, finished=1)]
+		for doc in (Doc(bad_into_good, purpose="Repack"), Doc(bad_into_good, purpose="Repack").split("C1")):
+			_v, refused = self.gate(doc, site=s)
+			self.assertIn("B-C1 (QC6): quality status is Failed", refused)
+		good_into_bad = [row(QC6, None, "B-C2", idx=1), row(None, QC6, "B-C1", idx=2, finished=1)]
+		for doc in (
+			Doc(good_into_bad, purpose="Repack", action="cancel"),
+			Doc(good_into_bad, purpose="Repack", action="cancel").split("C2"),
+		):
+			_v, refused = self.gate(doc, "before_cancel", site=s)
+			self.assertIn("B-C1 (QC6): quality status is Failed", refused)
+
+	def test_the_flag_with_anything_else_changed_is_judged(self):
+		self.assertTrue(self.gate(Doc(self.SPLIT(), purpose="Material Transfer").split())[1])
 		other = [row(RCV, None, "B-C2", idx=1), row(None, STORES, "B-C3", idx=2, finished=1)]
-		self.assertTrue(self.gate(Doc(other, purpose="Repack"))[1])
+		self.assertTrue(self.gate(Doc(other, purpose="Repack").split())[1])
 		self.assertTrue(
-			self.gate(Doc(self.SPLIT(STORES) + [row(RCV, None, "B-C1", idx=3)], purpose="Repack"))[1]
+			self.gate(Doc([*self.SPLIT(), row(RCV, None, "B-C1", idx=3)], purpose="Repack").split())[1]
 		)
+		# Powder Rejected is a hold warehouse too, but not Receiving
+		self.assertTrue(self.gate(Doc(self.SPLIT(REJ), purpose="Repack").split())[1])
+		s = site_with_containers()
+		s.settings = {}
+		self.assertTrue(self.gate(Doc(self.SPLIT(), purpose="Repack").split(), site=s)[1])
 
-	def test_a_repack_inside_a_warehouse_without_the_flag_is_judged_as_before(self):
-		self.assertEqual(
-			g.repack_within(Doc(self.SPLIT(STORES), purpose="Repack"), self.SPLIT(STORES)), STORES
-		)
-		v, refused = self.gate(Doc(self.SPLIT(STORES), purpose="Repack"))
-		self.assertFalse(refused)
-		self.assertEqual(v["refused"], [])
+	def test_split_repack(self):
+		def split(rows, purpose="Repack", flag="C2"):
+			return g.split_repack(Doc(rows, purpose=purpose).split(flag), rows, RCV)
 
-	def test_repack_within(self):
-		self.assertEqual(g.repack_within(Doc([], purpose="Repack"), self.SPLIT()), RCV)
-		self.assertIsNone(g.repack_within(Doc([], purpose="Repack"), []))
-		self.assertIsNone(g.repack_within(Doc([], purpose="Repack"), [row(None, None, "B-C2")]))
-		self.assertIsNone(
-			g.repack_within(Doc([], purpose="Repack"), [*self.SPLIT(), row(None, None, "B-C1", idx=3)]),
-			"a row with no warehouse disqualifies",
+		self.assertTrue(split(self.SPLIT()))
+		self.assertTrue(split(list(reversed(self.SPLIT()))))
+		self.assertFalse(split(self.SPLIT(), flag=None))
+		self.assertFalse(split(self.SPLIT(), flag=""))
+		self.assertFalse(g.split_repack(Doc(self.SPLIT(), purpose="Repack"), self.SPLIT(), RCV))
+		self.assertFalse(split(self.SPLIT(), purpose="Manufacture"))
+		self.assertFalse(split(self.SPLIT(QC6)))
+		self.assertFalse(split([]))
+		self.assertFalse(split(self.SPLIT()[:1]), "takes without putting back")
+		self.assertFalse(split(self.SPLIT()[1:]), "puts without taking")
+		self.assertFalse(split([*self.SPLIT(), row(None, None, "B-C1", idx=3)]), "a third row")
+		self.assertFalse(split([row(RCV, None, "B-C2"), row(RCV, None, "B-C3", idx=2)]), "two source rows")
+		self.assertFalse(split([row(None, RCV, "B-C2"), row(None, RCV, "B-C3", idx=2)]), "two finished rows")
+		self.assertFalse(
+			split([row(RCV, RCV, "B-C2"), row(None, RCV, "B-C3", idx=2)]), "a row with both sides"
 		)
-		self.assertIsNone(g.repack_within(Doc([], purpose="Manufacture"), self.SPLIT()))
-		self.assertIsNone(
-			g.repack_within(Doc([], purpose="Repack"), self.SPLIT()[:1]), "takes without putting back"
+		doc = types.SimpleNamespace(
+			get=lambda k: "Repack" if k == "stock_entry_type" else None, flags={g.SPLIT_FLAG: "C2"}
 		)
-		self.assertIsNone(g.repack_within(Doc([], purpose="Repack"), self.SPLIT()[1:]), "puts without taking")
-		self.assertEqual(
-			g.repack_within(
-				types.SimpleNamespace(get=lambda k: "Repack" if k == "stock_entry_type" else None),
-				self.SPLIT(),
-			),
-			RCV,
-		)
+		self.assertTrue(g.split_repack(doc, self.SPLIT(), RCV))
+
+	def test_receiving_is_read_from_the_settings_when_not_given(self):
+		s = site_with_containers()
+		f, patches = patched(s)
+		for p in patches:
+			p.start()
+		try:
+			self.assertTrue(g.split_repack(Doc(self.SPLIT(), purpose="Repack").split(), self.SPLIT()))
+			s.settings = {"powder_receiving_warehouse": QC6}
+			self.assertFalse(g.split_repack(Doc(self.SPLIT(), purpose="Repack").split(), self.SPLIT()))
+		finally:
+			for p in patches:
+				p.stop()
 
 
 class TestSpanish(unittest.TestCase):
