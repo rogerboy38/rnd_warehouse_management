@@ -240,9 +240,8 @@ def refusals(doc, reverse=False):
 		return []
 	cache, amb_cache, out, seen = {}, {}, [], {}
 	rows = (doc.get("items") or []) if reverse else effective_rows(doc)
-	within = repack_within(doc, rows)
-	if within and _hold_flag(within, cache):
-		return []
+	if repack_within(doc, rows):
+		return []  # nothing leaves the warehouse (in a warehouse without the flag no row is judged anyway)
 	for row in rows:
 		if not row_leaves_hold(row, cache, reverse):
 			continue

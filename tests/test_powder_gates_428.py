@@ -563,11 +563,18 @@ class TestWhereItRuns(Case):
 		text = self.refused(
 			s,
 			Doc(
-				[row(RCV, QC6, "B-C1", idx=1), row(RCV, QC6, "B-C1", idx=2), row(REJ, STORES, "B-C3", idx=3)]
+				[
+					row(RCV, QC6, "B-C1", idx=1),
+					row(RCV, QC6, "B-C1", idx=2),
+					row(REJ, STORES, "B-C3", idx=3),
+					row(RCV, QC6, "B-SUB", idx=4),
+					row(RCV, QC6, "B-SUB", idx=5),
+				]
 			),
 		)
 		self.assertEqual(text.count("Container C1 cannot leave"), 1)
-		self.assertEqual(len(text.split("<br>")), 2)
+		self.assertEqual(text.count("Batch B-SUB (lot record SUB) cannot leave"), 1)
+		self.assertEqual(len(text.split("<br>")), 3)
 
 	def test_names_are_escaped(self):
 		s = site_with_containers()
