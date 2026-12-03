@@ -1,0 +1,113 @@
+{
+ "actions": [],
+ "creation": "2026-12-02 00:00:00",
+ "description": "The warehouses and items of the powder receipt (TASKS-428): the stock gates read them from here, never from a warehouse name. Every gate is inert while its fields are empty.",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "powder_receipt_section",
+  "powder_receiving_warehouse",
+  "powder_rejected_warehouse",
+  "column_break_wqs1",
+  "qc_hold_warehouse",
+  "sfg_powder_warehouse",
+  "kg_per_cunete",
+  "laboratory_section",
+  "powder_laboratory_pairs"
+ ],
+ "fields": [
+  {
+   "fieldname": "powder_receipt_section",
+   "fieldtype": "Section Break",
+   "label": "Powder receipt"
+  },
+  {
+   "description": "Leaf warehouse with the QC hold flag, the target of every Dry Work Order. Stock leaves it only for the QC hold warehouse (Receipt certificate with every check OK) or for Powder Rejected (Receipt certificate with a check Not OK).",
+   "fieldname": "powder_receiving_warehouse",
+   "fieldtype": "Link",
+   "label": "Powder Receiving Warehouse",
+   "link_filters": "[[\"Warehouse\",\"is_group\",\"=\",0]]",
+   "options": "Warehouse"
+  },
+  {
+   "description": "Leaf warehouse with the QC hold flag for Containers whose Receipt certificate has a check Not OK. Only a Quality Manager may take stock out of it.",
+   "fieldname": "powder_rejected_warehouse",
+   "fieldtype": "Link",
+   "label": "Powder Rejected Warehouse",
+   "link_filters": "[[\"Warehouse\",\"is_group\",\"=\",0]]",
+   "options": "Warehouse"
+  },
+  {
+   "fieldname": "column_break_wqs1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "Leaf warehouse with the QC hold flag (AMBW-QC-006 SFG Hold). The Laboratory Work Order takes the powder from here only when its lot is Passed by an Analysis certificate.",
+   "fieldname": "qc_hold_warehouse",
+   "fieldtype": "Link",
+   "label": "QC Hold Warehouse",
+   "link_filters": "[[\"Warehouse\",\"is_group\",\"=\",0]]",
+   "options": "Warehouse"
+  },
+  {
+   "description": "Leaf warehouse where the Laboratory Work Order puts its item (SFG Aloe Vera Powder).",
+   "fieldname": "sfg_powder_warehouse",
+   "fieldtype": "Link",
+   "label": "SFG Powder Warehouse",
+   "link_filters": "[[\"Warehouse\",\"is_group\",\"=\",0]]",
+   "options": "Warehouse"
+  },
+  {
+   "description": "Stock quantity of one cuñete in kg, used when a barrel row records no net weight.",
+   "fieldname": "kg_per_cunete",
+   "fieldtype": "Float",
+   "label": "Kg per Cuñete",
+   "non_negative": 1
+  },
+  {
+   "fieldname": "laboratory_section",
+   "fieldtype": "Section Break",
+   "label": "Laboratory Work Order"
+  },
+  {
+   "description": "A Work Order that makes a Powder Item is a Dry Work Order. A Work Order that makes a Laboratory Item from a BOM that consumes its Powder Item is a Laboratory Work Order.",
+   "fieldname": "powder_laboratory_pairs",
+   "fieldtype": "Table",
+   "label": "Powder Laboratory Pairs",
+   "options": "Powder Laboratory Pair"
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "issingle": 1,
+ "links": [],
+ "modified": "2026-12-02 00:00:00",
+ "modified_by": "Administrator",
+ "module": "RND Warehouse Management",
+ "name": "Warehouse Quality Settings",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "email": 1,
+   "print": 1,
+   "read": 1,
+   "role": "Quality Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "email": 1,
+   "print": 1,
+   "read": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  }
+ ],
+ "row_format": "Dynamic",
+ "sort_field": "creation",
+ "sort_order": "ASC",
+ "states": [],
+ "track_changes": 1
+}
