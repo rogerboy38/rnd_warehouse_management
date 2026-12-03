@@ -75,14 +75,20 @@ def laboratory_pair(work_order, cfg=None):
 	`production_item` is a pair's laboratory item AND its BOM (`bom_no`) has a BOM Item that is that pair's powder
 	item. Names are never guessed: a Work Order without a BOM is not one."""
 	wo = _work_order_row(work_order)
-	if not wo or not wo.get("bom_no"):
+	if not wo:
+		return None
+	return laboratory_pair_of(wo.get("production_item"), wo.get("bom_no"), cfg)
+
+
+def laboratory_pair_of(production_item, bom_no, cfg=None):
+	"""`laboratory_pair`'s rule on values instead of a stored Work Order (a Work Order being saved is judged on its
+	own `production_item` and `bom_no`, which may not be in the database yet)."""
+	if not production_item or not bom_no:
 		return None
 	for p in _pairs(cfg):
-		if p.laboratory_item != wo.get("production_item"):
+		if p.laboratory_item != production_item:
 			continue
-		if frappe.db.exists(
-			"BOM Item", {"parent": wo.get("bom_no"), "parenttype": "BOM", "item_code": p.powder_item}
-		):
+		if frappe.db.exists("BOM Item", {"parent": bom_no, "parenttype": "BOM", "item_code": p.powder_item}):
 			return frappe._dict(powder_item=p.powder_item, laboratory_item=p.laboratory_item)
 	return None
 

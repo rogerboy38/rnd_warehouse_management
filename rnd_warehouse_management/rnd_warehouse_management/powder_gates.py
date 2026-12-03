@@ -18,6 +18,9 @@ fills the settings.
     pass the QC hold gate's own verdict (Batch AMB Passed, no hand hold above) AND that Passed must come from a
     certificate ("Own certificate" or "Inherited") whose specification is not of type Receipt
     (`amb_w_tds.receipt.specification_type`, looked up when called; without it the row is refused).
+  * G3 output (F.5's output, review finding 7), the Laboratory Work Order: at its Manufacture, every finished row
+    of the pair's laboratory item (A030x) must go to the SFG powder warehouse (`sfg_powder_warehouse`). The Work
+    Order itself: see `fill_laboratory_target` and `check_laboratory_target`. Inert while that setting is empty.
   * G4, the Dry Work Order (it makes a pair's powder item): at the Manufacture movement, every finished row of the
     powder item must go to Powder Receiving and name the stock Batch of a Container (decision 480; point 1 of the
     design brief). The Work Order itself: see `fill_dry_target` and `check_dry_target`.
@@ -289,6 +292,38 @@ def _g3(doc, rows, cfg, cache, out):
 	return True
 
 
+# ---------------------------------------------------------------- G3 output (F.5)
+
+
+def _g3_output(doc, rows, cfg, cache, out):
+	sfg = cfg.sfg_powder_warehouse
+	if (
+		not sfg
+		or not cfg.powder_laboratory_pairs
+		or not doc.get("work_order")
+		or _purpose(doc) != "Manufacture"
+	):
+		return False
+	wo = doc.get("work_order")
+	pair = pr.laboratory_pair(wo, cfg)
+	if not pair:
+		return False
+	item = pair.get("laboratory_item")
+	for row in rows:
+		if row.get("item_code") != item:
+			continue
+		if not (row.get("is_finished_item") or not row.get("s_warehouse")):
+			continue
+		t = row.get("t_warehouse")
+		if t != sfg:
+			out.append(
+				_(
+					"Row {0} puts laboratory item {1} of Laboratory Work Order {2} into {3}: a Laboratory Work Order's output must go to {4}."
+				).format(row.get("idx"), item, wo, _target(t), sfg)
+			)
+	return True
+
+
 # ---------------------------------------------------------------- G4
 
 
@@ -338,7 +373,7 @@ def _g4(doc, rows, cfg, cache, out):
 	return True
 
 
-GATES = (("G1", _g1), ("G2", _g2), ("G3", _g3), ("G4", _g4))
+GATES = (("G1", _g1), ("G2", _g2), ("G3", _g3), ("G3 output", _g3_output), ("G4", _g4))
 
 
 def check_powder_gates(doc, method=None):
@@ -425,6 +460,49 @@ def check_dry_target(doc, method=None):
 			_(
 				"Work Order {0} makes powder item {1}, so it is a Dry Work Order: its target warehouse must be {2}, not {3}."
 			).format(doc.get("name") or _("(new)"), item, rcv, doc.get("fg_warehouse") or _("empty")),
+			title=_("Powder receipt"),
+		)
+	return True
+
+
+# ---------------------------------------------------------------- G3 output on the Work Order
+
+
+def _laboratory_item(doc, cfg):
+	"""The laboratory item when the Work Order being saved is a Laboratory Work Order (its own production item and
+	BOM, `powder_receipt.laboratory_pair_of`), else None."""
+	pair = pr.laboratory_pair_of(doc.get("production_item"), doc.get("bom_no"), cfg)
+	return pair.get("laboratory_item") if pair else None
+
+
+def fill_laboratory_target(doc, method=None):
+	"""Work Order `before_validate`: a Laboratory Work Order with NO target warehouse gets the SFG powder warehouse
+	(before ERPNext's company default fills it). A target that is set is never changed (`check_laboratory_target`
+	judges it). Returns the warehouse it set, else None."""
+	cfg = pr.settings()
+	sfg = cfg.sfg_powder_warehouse
+	if not sfg or doc.get("fg_warehouse") or not _laboratory_item(doc, cfg):
+		return None
+	doc.fg_warehouse = sfg
+	return sfg
+
+
+def check_laboratory_target(doc, method=None):
+	"""Work Order `validate`: a Laboratory Work Order's target warehouse must be the SFG powder warehouse (F.5,
+	review finding 7). Refused, never overwritten, as G4 does for a Dry Work Order. Returns True when judged and
+	allowed, None when the rule does not apply."""
+	cfg = pr.settings()
+	sfg = cfg.sfg_powder_warehouse
+	if not sfg:
+		return None
+	item = _laboratory_item(doc, cfg)
+	if not item:
+		return None
+	if doc.get("fg_warehouse") != sfg:
+		frappe.throw(
+			_(
+				"Work Order {0} makes laboratory item {1} from a powder item, so it is a Laboratory Work Order: its target warehouse must be {2}, not {3}."
+			).format(doc.get("name") or _("(new)"), item, sfg, doc.get("fg_warehouse") or _("empty")),
 			title=_("Powder receipt"),
 		)
 	return True

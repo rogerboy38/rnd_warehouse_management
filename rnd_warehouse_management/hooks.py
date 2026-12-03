@@ -64,10 +64,17 @@ doc_events = {
     },
     "Work Order": {
         "before_insert": "rnd_warehouse_management.rnd_warehouse_management.workflow_utils.reset_workflow_state_on_amend",
-        # TASKS-428 F.4 G4 (decision 480): a Dry Work Order's target is Powder Receiving; filled only when empty,
-        # refused when different; inert while Warehouse Quality Settings is empty
-        "before_validate": "rnd_warehouse_management.rnd_warehouse_management.powder_gates.fill_dry_target",
-        "validate": "rnd_warehouse_management.rnd_warehouse_management.powder_gates.check_dry_target",
+        # TASKS-428 F.4 G4 (decision 480): a Dry Work Order's target is Powder Receiving; and (review finding 7) a
+        # Laboratory Work Order's target is the SFG powder warehouse; filled only when empty, refused when different;
+        # inert while Warehouse Quality Settings is empty
+        "before_validate": [
+            "rnd_warehouse_management.rnd_warehouse_management.powder_gates.fill_dry_target",
+            "rnd_warehouse_management.rnd_warehouse_management.powder_gates.fill_laboratory_target",
+        ],
+        "validate": [
+            "rnd_warehouse_management.rnd_warehouse_management.powder_gates.check_dry_target",
+            "rnd_warehouse_management.rnd_warehouse_management.powder_gates.check_laboratory_target",
+        ],
         "before_save": "rnd_warehouse_management.rnd_warehouse_management.work_order.before_save",
         "on_submit": "rnd_warehouse_management.rnd_warehouse_management.work_order.on_submit"
     },

@@ -59,3 +59,5 @@
 "the lot record {0} above its lot record {1} does not exist","el registro de lote {0}, sobre su registro de lote {1}, no existe",""
 "quality status is {0}","el estado de calidad es {0}",""
 "Only a Quality Manager may cancel this entry: row {0} put {1} into {2}, and cancelling takes it out of {2} again.","Solo un Quality Manager puede cancelar esta entrada: la fila {0} puso {1} en {2}, y cancelarla lo saca de {2} otra vez.",""
+"Row {0} puts laboratory item {1} of Laboratory Work Order {2} into {3}: a Laboratory Work Order's output must go to {4}.","La fila {0} pone el artículo laboratorio {1} de la Orden de Trabajo de Laboratorio {2} en {3}: la salida de una Orden de Trabajo de Laboratorio debe ir a {4}.",""
+"Work Order {0} makes laboratory item {1} from a powder item, so it is a Laboratory Work Order: its target warehouse must be {2}, not {3}.","La Orden de Trabajo {0} hace el artículo laboratorio {1} a partir de un artículo polvo, así que es una Orden de Trabajo de Laboratorio: su almacén destino debe ser {2}, no {3}.",""

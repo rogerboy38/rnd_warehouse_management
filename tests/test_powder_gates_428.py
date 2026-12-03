@@ -631,9 +631,7 @@ class TestG4Movement(Case):
 		s.released("C1")
 		v, refused = run_gates(
 			s,
-			Doc(
-				[row(None, STORES, "B-C1", item=LAB, finished=1)], purpose="Manufacture", work_order="WO-LAB"
-			),
+			Doc([row(None, SFG, "B-C1", item=LAB, finished=1)], purpose="Manufacture", work_order="WO-LAB"),
 		)
 		self.assertIsNone(refused)
 		self.assertNotIn("G4", v["judged"])
@@ -641,6 +639,68 @@ class TestG4Movement(Case):
 			s, Doc([row(None, STORES, "B-C1", finished=1)], purpose="Material Receipt", work_order="WO-DRY")
 		)
 		self.assertNotIn("G4", v["judged"])
+
+
+class TestG3Output(Case):
+	"""Review finding 7: a Laboratory Work Order's Manufacture puts its laboratory item (A030x) into the settings'
+	SFG powder warehouse, and nowhere else."""
+
+	def lab(self, rows, purpose="Manufacture", wo="WO-LAB"):
+		return Doc(rows, purpose=purpose, work_order=wo)
+
+	def test_the_laboratory_item_goes_to_the_sfg_powder_warehouse_only(self):
+		s = site_with_containers()
+		consumed = row(WIP, None, "B-C1", idx=1)
+		self.allowed(
+			s, self.lab([consumed, row(None, SFG, "B-C1", item=LAB, idx=2, finished=1)]), "G3 output"
+		)
+		for t in (STORES, RCV, QC6):
+			self.refused(
+				s,
+				self.lab([consumed, row(None, t, "B-C1", item=LAB, idx=2, finished=1)]),
+				"Row 2 puts laboratory item A0303 of Laboratory Work Order WO-LAB into " + t,
+				"must go to SFG",
+			)
+
+	def test_a_finished_row_without_the_flag_is_found_by_its_item(self):
+		s = site_with_containers()
+		self.refused(s, self.lab([row(None, STORES, "B-C1", item=LAB, finished=0)]), STORES, "SFG")
+
+	def test_rows_of_other_items_or_consumed_rows_are_not_judged(self):
+		s = site_with_containers()
+		rows = [
+			row(WIP, None, "B-C1", idx=1),
+			row(None, STORES, None, item="SCRAP", idx=2),
+			row(STORES, WIP, "B-C1", item=LAB, idx=3),
+			row(None, SFG, "B-C1", item=LAB, idx=4, finished=1),
+		]
+		self.allowed(s, self.lab(rows), "G3 output")
+
+	def test_not_a_laboratory_work_order_or_not_a_manufacture_is_not_judged(self):
+		s = site_with_containers()
+		bad = [row(None, STORES, "B-C1", item=LAB, finished=1)]
+		for doc in (
+			self.lab(bad, wo="WO-MIX"),
+			self.lab(bad, wo=None),
+			self.lab(bad, purpose="Material Receipt"),
+		):
+			v, refused = run_gates(s, doc)
+			self.assertIsNone(refused)
+			self.assertNotIn("G3 output", v["judged"])
+		s.bom_items.discard(
+			("BOM-LAB", POWDER)
+		)  # its BOM does not consume the powder item: not a Laboratory WO
+		v, refused = run_gates(s, self.lab(bad))
+		self.assertIsNone(refused)
+		self.assertNotIn("G3 output", v["judged"])
+
+	def test_inert_without_sfg_or_pairs(self):
+		bad = [row(None, STORES, "B-C1", item=LAB, finished=1)]
+		for settings, pairs in (({**SETTINGS, "sfg_powder_warehouse": None}, None), (None, [])):
+			s = site_with_containers(settings=settings, pairs=pairs)
+			v, refused = run_gates(s, self.lab(bad))
+			self.assertIsNone(refused)
+			self.assertNotIn("G3 output", v["judged"])
 
 
 class WO(dict):
@@ -695,6 +755,73 @@ class TestG4WorkOrder(unittest.TestCase):
 		self.assertIsNone(self.call(s, pg.fill_dry_target, d)[0])
 		self.assertEqual(
 			self.call(s, pg.check_dry_target, WO(production_item=POWDER, fg_warehouse=STORES)), (None, None)
+		)
+
+
+class TestLaboratoryWorkOrderTarget(TestG4WorkOrder):
+	"""Review finding 7 on the Work Order: a Laboratory Work Order's target is the SFG powder warehouse; filled only
+	when empty, refused when different (as G4 for a Dry Work Order)."""
+
+	def lab(self, **kw):
+		return WO(production_item=LAB, bom_no="BOM-LAB", **kw)
+
+	def test_an_empty_target_is_filled_a_chosen_one_never(self):
+		s = Site()
+		d = self.lab(fg_warehouse=None)
+		self.assertEqual(self.call(s, pg.fill_laboratory_target, d)[0], SFG)
+		self.assertEqual(d.fg_warehouse, SFG)
+		d = self.lab(fg_warehouse=STORES)
+		self.assertIsNone(self.call(s, pg.fill_laboratory_target, d)[0])
+		self.assertEqual(d.fg_warehouse, STORES)
+		for d in (
+			WO(production_item=MIX, bom_no="BOM-MIX", fg_warehouse=None),
+			WO(production_item=LAB, bom_no="BOM-MIX", fg_warehouse=None),
+			WO(production_item=LAB, bom_no=None, fg_warehouse=None),
+			WO(production_item=POWDER, bom_no="BOM-DRY", fg_warehouse=None),
+		):
+			self.call(s, pg.fill_laboratory_target, d)
+			self.assertIsNone(d.fg_warehouse, d)
+
+	def test_another_target_is_refused(self):
+		s = Site()
+		self.assertTrue(self.call(s, pg.check_laboratory_target, self.lab(name="WO-8", fg_warehouse=SFG))[0])
+		_v, refused = self.call(s, pg.check_laboratory_target, self.lab(name="WO-8", fg_warehouse=STORES))
+		for w in ("WO-8", LAB, "Laboratory Work Order", SFG, STORES):
+			self.assertIn(w, refused)
+		_v, refused = self.call(s, pg.check_laboratory_target, self.lab(fg_warehouse=None))
+		self.assertIn("(new)", refused)
+		self.assertIn("empty", refused)
+		self.assertEqual(
+			self.call(
+				s, pg.check_laboratory_target, WO(production_item=LAB, bom_no="BOM-MIX", fg_warehouse=STORES)
+			),
+			(None, None),
+		)
+		self.assertEqual(
+			self.call(
+				s, pg.check_laboratory_target, WO(production_item=MIX, bom_no="BOM-MIX", fg_warehouse=STORES)
+			),
+			(None, None),
+		)
+
+	def test_the_work_order_is_judged_on_its_own_values_not_the_stored_ones(self):
+		s = Site()
+		s.work_orders["WO-8"] = {"production_item": MIX, "bom_no": "BOM-MIX"}
+		_v, refused = self.call(s, pg.check_laboratory_target, self.lab(name="WO-8", fg_warehouse=STORES))
+		self.assertIsNotNone(refused)
+
+	def test_inert_while_the_settings_are_empty(self):
+		for settings in ({}, {**SETTINGS, "sfg_powder_warehouse": None}):
+			s = Site(settings=settings)
+			d = self.lab(fg_warehouse=None)
+			self.assertIsNone(self.call(s, pg.fill_laboratory_target, d)[0])
+			self.assertIsNone(d.fg_warehouse)
+			self.assertEqual(
+				self.call(s, pg.check_laboratory_target, self.lab(fg_warehouse=STORES)), (None, None)
+			)
+		s = Site(pairs=[])
+		self.assertEqual(
+			self.call(s, pg.check_laboratory_target, self.lab(fg_warehouse=STORES)), (None, None)
 		)
 
 
@@ -792,6 +919,25 @@ class TestWiring(Case):
 		self.assertFalse(self.call("Stock Entry", "on_cancel", Doc(into_rejected, action="cancel"), s))
 		s.roles = ("Quality Manager",)
 		self.assertFalse(self.call("Stock Entry", "before_cancel", Doc(into_rejected, action="cancel"), s))
+
+	def test_work_order_events_reach_the_laboratory_target(self):
+		s = Site()
+		d = WO(production_item=LAB, bom_no="BOM-LAB", fg_warehouse=None)
+		self.assertFalse(self.call("Work Order", "before_validate", d, s))
+		self.assertEqual(d.fg_warehouse, SFG)
+		self.assertTrue(
+			self.call(
+				"Work Order", "validate", WO(production_item=LAB, bom_no="BOM-LAB", fg_warehouse=STORES), s
+			)
+		)
+
+	def test_stock_entry_events_reach_the_laboratory_output(self):
+		s = site_with_containers()
+		s.hold = set()
+		bad = Doc(
+			[row(None, STORES, "B-C1", item=LAB, finished=1)], purpose="Manufacture", work_order="WO-LAB"
+		)
+		self.assertTrue(self.call("Stock Entry", "before_submit", bad, s))
 
 	def test_work_order_events_reach_g4(self):
 		s = Site()
