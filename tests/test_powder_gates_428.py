@@ -678,6 +678,10 @@ class TestQcHoldGateRepackExemption(unittest.TestCase):
 		self.assertEqual(g.repack_within(Doc([], purpose="Repack"), self.SPLIT()), RCV)
 		self.assertIsNone(g.repack_within(Doc([], purpose="Repack"), []))
 		self.assertIsNone(g.repack_within(Doc([], purpose="Repack"), [row(None, None, "B-C2")]))
+		self.assertIsNone(
+			g.repack_within(Doc([], purpose="Repack"), [*self.SPLIT(), row(None, None, "B-C1", idx=3)]),
+			"a row with no warehouse disqualifies",
+		)
 		self.assertIsNone(g.repack_within(Doc([], purpose="Manufacture"), self.SPLIT()))
 		self.assertIsNone(
 			g.repack_within(Doc([], purpose="Repack"), self.SPLIT()[:1]), "takes without putting back"
