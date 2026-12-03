@@ -213,13 +213,37 @@ def effective_rows(doc):
 	return out
 
 
+def repack_within(doc, rows):
+	"""The one warehouse a Repack keeps all its stock in, else None (TASKS-428 F.7): the entry's purpose is Repack,
+	every row's source and target, where set, is that same warehouse (a row with neither does not qualify), and the
+	entry both takes from it and puts into it. The split of a Container's cuñetes is such a Repack: the stock changes
+	Batch and stays where it is."""
+	if (doc.get("purpose") or doc.get("stock_entry_type")) != "Repack" or not rows:
+		return None
+	names, takes, puts = set(), False, False
+	for r in rows:
+		sides = [w for w in (r.get("s_warehouse"), r.get("t_warehouse")) if w]
+		if not sides:
+			return None
+		names.update(sides)
+		takes, puts = takes or bool(r.get("s_warehouse")), puts or bool(r.get("t_warehouse"))
+	return names.pop() if len(names) == 1 and takes and puts else None
+
+
 def refusals(doc, reverse=False):
 	"""[(batch, warehouse, why, status, qty)] for every lot the entry takes out of a hold warehouse unjudged or not
-	Passed (`reverse`: as a cancel would). A submit is judged on the rows as validate_warehouse will leave them."""
+	Passed (`reverse`: as a cancel would). A submit is judged on the rows as validate_warehouse will leave them.
+
+	TASKS-428 F.7: a Repack whose every row's source and target is the same hold warehouse is not judged, in either
+	direction: the stock stays in hold (only its Batch changes), so nothing leaves the warehouse."""
 	if not frappe.get_meta("Warehouse").has_field(HOLD_FIELD):
 		return []
 	cache, amb_cache, out, seen = {}, {}, [], {}
-	for row in (doc.get("items") or []) if reverse else effective_rows(doc):
+	rows = (doc.get("items") or []) if reverse else effective_rows(doc)
+	within = repack_within(doc, rows)
+	if within and _hold_flag(within, cache):
+		return []
+	for row in rows:
 		if not row_leaves_hold(row, cache, reverse):
 			continue
 		wh = row.get("t_warehouse") if reverse else row.get("s_warehouse")

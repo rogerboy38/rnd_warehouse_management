@@ -266,13 +266,18 @@ def before_validate(doc, method):
     check_qc_hold_release(doc, method)
 
 def before_submit(doc, method):
-    """Hook for before_submit event (the QC hold gate now runs at before_validate)"""
-    pass
+    """Hook for before_submit event (the QC hold gate now runs at before_validate): the powder receipt's stock
+    gates G1-G4 (TASKS-428 F.4), inert while Warehouse Quality Settings is empty"""
+    from rnd_warehouse_management.rnd_warehouse_management.powder_gates import check_powder_gates
+    check_powder_gates(doc, method)
 
 def on_submit(doc, method):
-    """Hook for on_submit event - QC hold second line, then Phase 5.2: Auto-create QI on Manufacture"""
+    """Hook for on_submit event - QC hold second line, the powder gates' second line (only when ignore_validate
+    skipped before_submit, TASKS-428 F.4), then Phase 5.2: Auto-create QI on Manufacture"""
     from rnd_warehouse_management.rnd_warehouse_management.qc_hold_gate import check_qc_hold_release
     check_qc_hold_release(doc, method)
+    from rnd_warehouse_management.rnd_warehouse_management.powder_gates import check_powder_gates
+    check_powder_gates(doc, method)
     from rnd_warehouse_management.rnd_warehouse_management.qi_automation import create_quality_inspection_on_manufacture
     create_quality_inspection_on_manufacture(doc, method)
 
