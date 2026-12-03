@@ -58,3 +58,4 @@
 "the lot record {0} above its lot record {1} is on a hold (Hold action)","el registro de lote {0}, sobre su registro de lote {1}, está retenido (Hold action)",""
 "the lot record {0} above its lot record {1} does not exist","el registro de lote {0}, sobre su registro de lote {1}, no existe",""
 "quality status is {0}","el estado de calidad es {0}",""
+"Only a Quality Manager may cancel this entry: row {0} put {1} into {2}, and cancelling takes it out of {2} again.","Solo un Quality Manager puede cancelar esta entrada: la fila {0} puso {1} en {2}, y cancelarla lo saca de {2} otra vez.",""

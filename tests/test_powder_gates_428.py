@@ -457,6 +457,79 @@ class TestG2(Case):
 		self.assertNotIn("G2", v["judged"])
 
 
+def run_cancel(site, doc, method="before_cancel"):
+	"""-> (verdict or None, refusal text or None) of G2 at a cancel"""
+	f, patches = patched(site)
+	for p in patches:
+		p.start()
+	try:
+		return pg.check_rejected_cancel(doc, method), None
+	except Refused as e:
+		return None, str(e)
+	finally:
+		for p in patches:
+			p.stop()
+
+
+class TestG2AtCancel(unittest.TestCase):
+	"""Review finding 4: cancelling an entry that put stock INTO Powder Rejected takes it out again."""
+
+	def cancel(self, rows, **kw):
+		return Doc(rows, action="cancel", **kw)
+
+	def test_a_cancel_that_takes_stock_out_of_rejected_needs_a_quality_manager(self):
+		s = site_with_containers()
+		into_rejected = self.cancel([row(RCV, REJ, "B-C3", idx=2)])
+		_v, refused = run_cancel(s, into_rejected)
+		self.assertIn(
+			"Only a Quality Manager may cancel this entry: row 2 put Container C3 into REJ", refused
+		)
+		v, refused = run_cancel(site_with_containers(roles=("Quality Manager",)), into_rejected)
+		self.assertIsNone(refused)
+		self.assertEqual(v, {"judged": True, "refused": []})
+		for roles in (("Stock Manager",), ("QC Hold Override",), ("System Manager",)):
+			self.assertIsNotNone(run_cancel(site_with_containers(roles=roles), into_rejected)[1], roles)
+
+	def test_any_row_into_rejected_from_anywhere_or_from_nowhere(self):
+		s = site_with_containers()
+		for src in (QC6, STORES, None):
+			_v, refused = run_cancel(s, self.cancel([row(src, REJ, "B-C1")], purpose="Material Receipt"))
+			self.assertIn("into REJ", refused, src)
+		_v, refused = run_cancel(s, self.cancel([row(RCV, REJ, None, item="PALLET")]))
+		self.assertIn("put PALLET into REJ", refused)
+
+	def test_rows_that_do_not_put_stock_into_rejected_are_not_judged(self):
+		s = site_with_containers()
+		for r in (
+			row(REJ, REJ, "B-C1"),
+			row(REJ, STORES, "B-C1"),
+			row(RCV, QC6, "B-C1"),
+			row(None, RCV, "B-C1"),
+		):
+			v, refused = run_cancel(s, self.cancel([r]))
+			self.assertIsNone(refused, r)
+			self.assertEqual(v, {"judged": True, "refused": []})
+
+	def test_where_it_runs_and_inert_without_rejected(self):
+		s = site_with_containers()
+		bad = [row(RCV, REJ, "B-C3")]
+		self.assertEqual(run_cancel(s, self.cancel(bad), "on_cancel"), (None, None))
+		self.assertIsNotNone(run_cancel(s, self.cancel(bad, ignore_validate=True), "on_cancel")[1])
+		for method in ("before_submit", "on_submit", "before_validate", None):
+			self.assertEqual(run_cancel(s, self.cancel(bad), method), (None, None), method)
+		s.settings = {"powder_receiving_warehouse": RCV}
+		self.assertEqual(run_cancel(s, self.cancel(bad)), ({"judged": False, "refused": []}, None))
+
+	def test_one_sentence_per_row_escaped(self):
+		s = site_with_containers()
+		s.lot("<b>X</b>", parent="SUB")
+		_v, refused = run_cancel(
+			s, self.cancel([row(RCV, REJ, "B-C3", idx=1), row(RCV, REJ, "B-<b>X</b>", idx=2)])
+		)
+		self.assertEqual(len(refused.split("<br>")), 2)
+		self.assertIn("&lt;b&gt;X&lt;/b&gt;", refused)
+
+
 class TestG3(Case):
 	def lab(self, rows, purpose="Material Transfer for Manufacture", wo="WO-LAB"):
 		return Doc(rows, purpose=purpose, work_order=wo)
@@ -695,6 +768,30 @@ class TestWiring(Case):
 		)
 		s.states["C2"] = ("receivable", "RC-2")
 		self.assertFalse(self.call("Stock Entry", "before_submit", Doc([row(RCV, QC6, "B-C2")]), s))
+
+	def test_stock_entry_cancel_events_reach_g2(self):
+		"""The QC hold gate's cancel line does not judge a Receiving -> Rejected row (both carry the hold flag); G2
+		at a cancel does, at before_cancel and (validation skipped) at on_cancel."""
+		s = site_with_containers()
+		into_rejected = [row(RCV, REJ, "B-C3")]
+		f, patches = patched(s)
+		for p in patches:
+			p.start()
+		try:
+			qc = g.check_qc_hold_release(Doc(into_rejected, action="cancel"), "before_cancel")
+		finally:
+			for p in patches:
+				p.stop()
+		self.assertEqual(qc["refused"], [])  # the QC hold gate alone lets it through (review DEFECT_9)
+		self.assertTrue(self.call("Stock Entry", "before_cancel", Doc(into_rejected, action="cancel"), s))
+		self.assertTrue(
+			self.call(
+				"Stock Entry", "on_cancel", Doc(into_rejected, action="cancel", ignore_validate=True), s
+			)
+		)
+		self.assertFalse(self.call("Stock Entry", "on_cancel", Doc(into_rejected, action="cancel"), s))
+		s.roles = ("Quality Manager",)
+		self.assertFalse(self.call("Stock Entry", "before_cancel", Doc(into_rejected, action="cancel"), s))
 
 	def test_work_order_events_reach_g4(self):
 		s = Site()

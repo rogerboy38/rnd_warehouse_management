@@ -16,6 +16,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, ROOT)
 PKG = os.path.join(ROOT, "rnd_warehouse_management")
 
+from rnd_warehouse_management.rnd_warehouse_management import powder_receipt as pr  # noqa: E402
 from rnd_warehouse_management.rnd_warehouse_management import qc_hold_gate as g  # noqa: E402
 
 hooks = importlib.import_module("rnd_warehouse_management.hooks")
@@ -579,7 +580,9 @@ class TestWiring(GateCase):
 
 	def call(self, event, doc, **kw):
 		f = fake_frappe(**kw)
-		with mock.patch.object(g, "frappe", f), mock.patch.object(g, "_", lambda s: s):
+		# the cancel events also run G2 at a cancel (TASKS-428 review finding 4): inert with empty powder settings
+		empty = mock.patch.object(pr, "settings", lambda: types.SimpleNamespace(powder_rejected_warehouse=None))
+		with mock.patch.object(g, "frappe", f), mock.patch.object(g, "_", lambda s: s), empty:
 			try:
 				self.resolve("Stock Entry", event)(doc, event)
 				return False

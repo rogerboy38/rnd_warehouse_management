@@ -25,7 +25,8 @@ fills the settings.
 WHERE (Frappe 16.17.5): Stock Entry `before_submit`, beside the lot app's barrels check, and again at `on_submit`
 when `doc.flags.ignore_validate` is set (that flag skips `before_submit`), as the QC hold gate does. At both points
 the rows are judged with the warehouses ERPNext's validate_warehouse gives them (`qc_hold_gate.effective_rows`).
-Cancel is not judged. A row's Batches are read per row (`qc_hold_gate.row_batches`: the bundle, else batch_no); a
+A cancel is judged by G2 only (`check_rejected_cancel`, Stock Entry `before_cancel`, and `on_cancel` when
+`ignore_validate` skipped it): cancelling a row that put stock INTO Powder Rejected takes it out again. A row's Batches are read per row (`qc_hold_gate.row_batches`: the bundle, else batch_no); a
 row of a batch-tracked item that names no Batch is refused where a gate needs its Batch.
 """
 
@@ -358,6 +359,42 @@ def check_powder_gates(doc, method=None):
 	if out:
 		frappe.throw("<br>".join(escape_html(s) for s in out), title=_("Powder receipt"))
 	return {"judged": judged, "refused": out}
+
+
+# ---------------------------------------------------------------- G2 at a cancel
+
+
+def check_rejected_cancel(doc, method=None):
+	"""Stock Entry hook, G2 at a cancel (review finding 4): cancelling an entry whose row put stock INTO Powder
+	Rejected (target Powder Rejected, source anything else or none) takes that stock out of Powder Rejected again, so
+	it needs Quality Manager as G2 does at submit. The QC hold gate's cancel line does not see it when the row came
+	from another hold warehouse (Powder Receiving): both carry the hold flag. `before_cancel`, and `on_cancel` only
+	when `ignore_validate` skipped `before_cancel` (Frappe 16.17.5 `run_before_save_methods`). The submitted rows are
+	judged as stored, as the QC hold gate's cancel line does. Inert while Powder Rejected is not set.
+	Returns {"judged": bool, "refused": [sentences]} (None when not run)."""
+	if method not in ("before_cancel", "on_cancel"):
+		return None
+	if method == "on_cancel" and not doc.flags.ignore_validate:
+		return None  # before_cancel already ran
+	rej = pr.settings().powder_rejected_warehouse
+	if not rej:
+		return {"judged": False, "refused": []}
+	if REJECTED_ROLE in frappe.get_roles():
+		return {"judged": True, "refused": []}
+	cache, out = {}, []
+	for row in doc.get("items") or []:
+		if row.get("t_warehouse") != rej or row.get("s_warehouse") == rej:
+			continue
+		what = [_who(b, cache) for b, _q in gate.row_batches(row)] or [row.get("item_code")]
+		out.append(
+			_(
+				"Only a Quality Manager may cancel this entry: row {0} put {1} into {2}, and cancelling takes it out of {2} again."
+			).format(row.get("idx"), ", ".join(what), rej)
+		)
+	out = list(dict.fromkeys(out))
+	if out:
+		frappe.throw("<br>".join(escape_html(s) for s in out), title=_("Powder receipt"))
+	return {"judged": True, "refused": out}
 
 
 # ---------------------------------------------------------------- G4 on the Work Order

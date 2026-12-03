@@ -282,14 +282,20 @@ def on_submit(doc, method):
     create_quality_inspection_on_manufacture(doc, method)
 
 def before_cancel(doc, method):
-    """Hook for before_cancel event: QC hold gate for a cancel that takes a lot out of a hold warehouse"""
+    """Hook for before_cancel event: QC hold gate for a cancel that takes a lot out of a hold warehouse, then G2 at a
+    cancel (TASKS-428 review finding 4): a cancel that takes stock out of Powder Rejected needs Quality Manager"""
     from rnd_warehouse_management.rnd_warehouse_management.qc_hold_gate import check_qc_hold_release
     check_qc_hold_release(doc, method)
+    from rnd_warehouse_management.rnd_warehouse_management.powder_gates import check_rejected_cancel
+    check_rejected_cancel(doc, method)
 
 def on_cancel(doc, method):
-    """Hook for on_cancel event: QC hold second line, only when ignore_validate skipped before_cancel"""
+    """Hook for on_cancel event: QC hold second line and G2's second line at a cancel, only when ignore_validate
+    skipped before_cancel"""
     from rnd_warehouse_management.rnd_warehouse_management.qc_hold_gate import check_qc_hold_release
     check_qc_hold_release(doc, method)
+    from rnd_warehouse_management.rnd_warehouse_management.powder_gates import check_rejected_cancel
+    check_rejected_cancel(doc, method)
 
 def on_update_after_submit(doc, method):
     """Hook for on_update_after_submit event"""
