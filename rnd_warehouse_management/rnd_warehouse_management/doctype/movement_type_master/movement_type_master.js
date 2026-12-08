@@ -3,13 +3,6 @@
 
 frappe.ui.form.on('Movement Type Master', {
     refresh: function(frm) {
-        // Add custom buttons
-        if (!frm.is_new()) {
-            frm.add_custom_button(__('Test Validation Rules'), function() {
-                test_validation_rules(frm);
-            });
-        }
-        
         // Set default values for new documents
         if (frm.is_new()) {
             frm.set_value('is_active', 1);
@@ -57,48 +50,4 @@ function get_suggested_movement_type(category) {
         'Reservation': 'None'
     };
     return mapping[category] || null;
-}
-
-function test_validation_rules(frm) {
-    if (!frm.doc.validation_rules) {
-        frappe.msgprint(__('No validation rules defined'));
-        return;
-    }
-    
-    // Create a test stock entry object
-    let test_stock_entry = {
-        from_warehouse: 'Test Warehouse - Source',
-        to_warehouse: 'Test Warehouse - Target',
-        items: [
-            {
-                item_code: 'TEST-ITEM-001',
-                qty: 100
-            }
-        ]
-    };
-    
-    frappe.call({
-        method: 'rnd_warehouse_management.rnd_warehouse_management.doctype.movement_type_master.movement_type_master.validate_movement_type_for_stock_entry',
-        args: {
-            movement_code: frm.doc.movement_code,
-            stock_entry_data: test_stock_entry
-        },
-        callback: function(r) {
-            if (r.message) {
-                if (r.message.valid) {
-                    frappe.msgprint({
-                        title: __('Validation Test Successful'),
-                        message: __('The validation rules executed successfully'),
-                        indicator: 'green'
-                    });
-                } else {
-                    frappe.msgprint({
-                        title: __('Validation Test Failed'),
-                        message: r.message.message,
-                        indicator: 'red'
-                    });
-                }
-            }
-        }
-    });
 }

@@ -94,8 +94,7 @@ def get_movement_type_details(movement_code):
         "erpnext_stock_entry_purpose": movement_type.erpnext_stock_entry_purpose,
         "requires_source_warehouse": movement_type.requires_source_warehouse,
         "requires_target_warehouse": movement_type.requires_target_warehouse,
-        "auto_create_gi_gt_slip": movement_type.auto_create_gi_gt_slip,
-        "validation_rules": movement_type.validation_rules
+        "auto_create_gi_gt_slip": movement_type.auto_create_gi_gt_slip
     }
 
 
@@ -174,32 +173,8 @@ def validate_movement_type_for_stock_entry(movement_code, stock_entry_data):
             "message": f"Movement type {movement_code} requires a target warehouse"
         }
     
-    # Execute custom validation rules if defined
-    if movement_type.validation_rules:
-        try:
-            # Create a safe execution context
-            exec_context = {
-                "frappe": frappe,
-                "stock_entry": stock_entry_data,
-                "movement_type": movement_type,
-                "valid": True,
-                "message": ""
-            }
-            
-            exec(movement_type.validation_rules, exec_context)
-            
-            if not exec_context.get("valid", True):
-                return {
-                    "valid": False,
-                    "message": exec_context.get("message", "Custom validation failed")
-                }
-        except Exception as e:
-            frappe.log_error(f"Movement Type Validation Error: {str(e)}")
-            return {
-                "valid": False,
-                "message": f"Validation rule execution failed: {str(e)}"
-            }
-    
+    # TASKS-482 H.1: the stored `validation_rules` text is never run (it was exec'd here with the real frappe).
+
     return {
         "valid": True,
         "message": "Validation successful",

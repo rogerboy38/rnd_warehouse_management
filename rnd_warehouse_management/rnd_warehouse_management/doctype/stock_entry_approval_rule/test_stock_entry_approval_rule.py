@@ -97,7 +97,7 @@ class TestStockEntryApprovalRule(unittest.TestCase):
 		self.assertEqual(rule.conditional_logic, "stock_entry.total_value > 10000")
 	
 	def test_invalid_conditional_logic(self):
-		"""Test invalid conditional logic throws error"""
+		"""TASKS-482 H.1: the text is never compiled or run, so even invalid Python saves (the field is hidden and read-only)"""
 		rule = frappe.get_doc({
 			"doctype": "Stock Entry Approval Rule",
 			"movement_type": "261",
@@ -108,4 +108,4 @@ class TestStockEntryApprovalRule(unittest.TestCase):
 			"enabled": 1
 		})
 		
-		self.assertRaises(frappe.ValidationError, rule.insert)
+		rule.insert()

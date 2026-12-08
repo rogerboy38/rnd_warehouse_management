@@ -109,11 +109,13 @@
    "label": "Advanced Configuration"
   },
   {
-   "description": "Python expression for conditional approval (e.g., stock_entry.total_value > 10000). Leave blank for always applicable.",
+   "description": "Retired (TASKS-482): this text is never evaluated; a patch empties stored values.",
    "fieldname": "conditional_logic",
    "fieldtype": "Code",
+   "hidden": 1,
    "label": "Conditional Logic (Python)",
-   "options": "Python"
+   "options": "Python",
+   "read_only": 1
   },
   {
    "fieldname": "description",
@@ -123,7 +125,7 @@
  ],
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-01-29 20:07:52.999604",
+ "modified": "2026-12-08 23:40:00.000000",
  "modified_by": "Administrator",
  "module": "RND Warehouse Management",
  "name": "Stock Entry Approval Rule",
