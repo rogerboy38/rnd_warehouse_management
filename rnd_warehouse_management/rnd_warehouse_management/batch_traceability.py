@@ -3,6 +3,7 @@
 """Phase 5.5: Batch Traceability & Quality Chain
 Batch genealogy, CoA generation, hold/release workflow, traceability reports."""
 import frappe
+from rnd_warehouse_management.access import QUALITY_WRITERS, TRACEABILITY_READERS, require_roles
 from frappe import _
 from frappe.utils import now_datetime, nowdate, getdate
 import json
@@ -16,6 +17,7 @@ import json
 def get_batch_genealogy(batch_id):
     """Trace a batch backwards through all manufacturing steps.
     Returns tree of parent batches, QI results, and stock entries."""
+    require_roles(TRACEABILITY_READERS)
     if not frappe.db.exists("Batch", batch_id):
         frappe.throw(_("Batch {0} not found").format(batch_id))
     
@@ -109,6 +111,7 @@ def _build_genealogy_node(batch_id, depth=0, max_depth=10):
 @frappe.whitelist()
 def generate_coa(batch_id):
     """Generate Certificate of Analysis data for a batch."""
+    require_roles(TRACEABILITY_READERS)
     if not frappe.db.exists("Batch", batch_id):
         frappe.throw(_("Batch {0} not found").format(batch_id))
     
@@ -176,6 +179,7 @@ def generate_coa(batch_id):
 @frappe.whitelist()
 def hold_batch(batch_id, reason="", create_nc=True):
     """Place a batch on hold - move to quarantine zone, create NC."""
+    require_roles(QUALITY_WRITERS)
     if not frappe.db.exists("Batch", batch_id):
         frappe.throw(_("Batch {0} not found").format(batch_id))
     
@@ -220,6 +224,7 @@ def hold_batch(batch_id, reason="", create_nc=True):
 @frappe.whitelist()
 def release_batch(batch_id):
     """Release a batch from hold - verify all QI passing, no open NCs."""
+    require_roles(QUALITY_WRITERS)
     if not frappe.db.exists("Batch", batch_id):
         frappe.throw(_("Batch {0} not found").format(batch_id))
     
@@ -271,6 +276,7 @@ def release_batch(batch_id):
 @frappe.whitelist()
 def get_full_traceability(batch_id):
     """Complete traceability report for a batch."""
+    require_roles(TRACEABILITY_READERS)
     genealogy = get_batch_genealogy(batch_id)
     coa = generate_coa(batch_id)
     

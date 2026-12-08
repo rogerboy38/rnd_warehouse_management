@@ -3,6 +3,7 @@ Warehouse Environmental Monitoring Utilities
 Handles temperature and humidity validation, parsing, and calculations
 """
 import frappe
+from rnd_warehouse_management.access import WAREHOUSE_READERS, WAREHOUSE_WRITERS, require_roles
 from frappe import _
 import re
 
@@ -155,6 +156,7 @@ def validate_warehouse_monitoring(doc, method=None):
 @frappe.whitelist()
 def parse_and_update_temperature(warehouse_name, temperature_str):
     """Parse temperature string and update warehouse fields"""
+    require_roles(WAREHOUSE_WRITERS)
     doc = frappe.get_doc("Warehouse", warehouse_name)
     parsed = WarehouseMonitoring.parse_temperature_string(temperature_str)
     
@@ -193,6 +195,7 @@ def parse_and_update_temperature(warehouse_name, temperature_str):
 @frappe.whitelist()
 def check_environmental_status(warehouse_name):
     """Check environmental status of warehouse"""
+    require_roles(WAREHOUSE_READERS)
     doc = frappe.get_doc("Warehouse", warehouse_name)
     
     status = {

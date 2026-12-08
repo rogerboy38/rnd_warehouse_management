@@ -1,4 +1,5 @@
 import frappe
+from rnd_warehouse_management.access import STOCK_READERS, WAREHOUSE_READERS, WAREHOUSE_WRITERS, require_roles
 from frappe import _
 from frappe.utils import flt
 
@@ -119,6 +120,7 @@ def update_temperature_settings(doc):
 @frappe.whitelist()
 def create_warehouse_hierarchy(company, locations=None):
 	"""API endpoint to create complete warehouse hierarchy"""
+	require_roles(WAREHOUSE_WRITERS)
 	try:
 		if not locations:
 			locations = ["AMB-W"]  # Default location
@@ -181,6 +183,7 @@ def create_warehouse_hierarchy(company, locations=None):
 @frappe.whitelist()
 def get_warehouse_dashboard_data(warehouse=None):
 	"""API endpoint to get warehouse dashboard data"""
+	require_roles(WAREHOUSE_READERS)
 	try:
 		filters = {}
 		if warehouse:
@@ -251,6 +254,7 @@ def get_item_stock_locations(item_code: str) -> List[dict]:
     Returns:
         List of dicts with warehouse, actual_qty, reserved_qty, available_qty
     """
+    require_roles(STOCK_READERS)
     if not item_code:
         frappe.throw(_("item_code is required"))
 
@@ -305,6 +309,7 @@ def get_kardex(
     Returns:
         List of SLE dicts ordered by posting_date, posting_time
     """
+    require_roles(STOCK_READERS)
     filters = {}
     conditions = ["sle.is_cancelled = 0"]
 
@@ -381,6 +386,7 @@ def get_oos_risk_list(
     Returns:
         List of risk dicts sorted by status then days_of_supply ASC
     """
+    require_roles(STOCK_READERS)
     if not company:
         frappe.throw(_("company is required"))
 
@@ -522,6 +528,7 @@ def get_oos_risk_list(
 @frappe.whitelist()
 def get_warehouses_by_type(company, warehouse_type=None):
     """Return warehouses for a company, optionally filtered by type."""
+    require_roles(WAREHOUSE_READERS)
     filters = {"company": company, "is_group": 0, "disabled": 0}
     if warehouse_type:
         filters["warehouse_type"] = warehouse_type
@@ -544,6 +551,7 @@ def get_warehouses_by_type(company, warehouse_type=None):
 @frappe.whitelist()
 def get_zone_temperature_status(warehouse=None):
     """Get temperature status for monitored warehouses."""
+    require_roles(WAREHOUSE_READERS)
     from rnd_warehouse_management.rnd_warehouse_management.warehouse_monitoring import (
         get_zone_warehouses, evaluate_temperature
     )
@@ -572,6 +580,7 @@ def get_zone_temperature_status(warehouse=None):
 @frappe.whitelist()
 def assign_warehouse_zone(warehouse, zone_type):
     """Assign a zone type to a warehouse and set default temperature ranges."""
+    require_roles(WAREHOUSE_WRITERS)
     from rnd_warehouse_management.rnd_warehouse_management.warehouse_monitoring import ZONE_DEFAULTS
     
     if zone_type not in ZONE_DEFAULTS:
@@ -605,6 +614,7 @@ def assign_warehouse_zone(warehouse, zone_type):
 @frappe.whitelist()
 def update_warehouse_temperature(warehouse, temperature, source="manual"):
     """Update current temperature for a warehouse (manual or IoT)."""
+    require_roles(WAREHOUSE_WRITERS)
     from frappe.utils import now_datetime
     
     doc = frappe.get_doc("Warehouse", warehouse)

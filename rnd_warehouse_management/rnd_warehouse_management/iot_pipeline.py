@@ -2,6 +2,7 @@
 Data validation, health monitoring, buffering support, drift detection,
 and compression for production-grade IoT pipeline reliability."""
 import frappe
+from rnd_warehouse_management.access import IOT_READERS, IOT_WRITERS, require_roles
 from frappe import _
 from frappe.utils import now_datetime, add_to_date, time_diff_in_seconds
 import json
@@ -31,6 +32,7 @@ SENSOR_RANGES = {
 @frappe.whitelist()
 def validate_sensor_reading(sensor_type, value, field="temperature"):
     """Validate a sensor reading: range check + outlier detection."""
+    require_roles(IOT_READERS)
     try:
         value = float(value)
     except (ValueError, TypeError):
@@ -109,6 +111,7 @@ def get_sensor_stats(sensor_type, minutes=30):
 @frappe.whitelist()
 def check_sensor_health(sensor_type=None):
     """Check health status of sensors. Returns uptime, error rate, last reading."""
+    require_roles(IOT_READERS)
     if not frappe.db.exists("DocType", "IoT Sensor Reading"):
         return {"error": "IoT Sensor Reading doctype not found"}
 
@@ -185,6 +188,7 @@ def _check_single_sensor_health(sensor_type):
 @frappe.whitelist()
 def detect_sensor_drift(sensor_type, window_hours=24):
     """Detect if a sensor is drifting from its expected baseline."""
+    require_roles(IOT_READERS)
     if not frappe.db.exists("DocType", "IoT Sensor Reading"):
         return {"error": "IoT Sensor Reading doctype not found"}
 
@@ -236,6 +240,7 @@ def detect_sensor_drift(sensor_type, window_hours=24):
 @frappe.whitelist()
 def get_aggregated_readings(sensor_type, interval_minutes=60, hours=24):
     """Get aggregated sensor readings (avg, min, max, count per interval)."""
+    require_roles(IOT_READERS)
     if not frappe.db.exists("DocType", "IoT Sensor Reading"):
         return []
 
@@ -265,6 +270,7 @@ def get_aggregated_readings(sensor_type, interval_minutes=60, hours=24):
 @frappe.whitelist()
 def report_buffer_status(rpi_id, buffered_count=0, last_sync=None):
     """RPi reports its buffer status to ERPNext for monitoring."""
+    require_roles(IOT_WRITERS)
     return {
         "received": True,
         "rpi_id": rpi_id,
@@ -277,6 +283,7 @@ def report_buffer_status(rpi_id, buffered_count=0, last_sync=None):
 @frappe.whitelist()
 def get_pipeline_dashboard():
     """Get complete IoT pipeline health dashboard data."""
+    require_roles(IOT_READERS)
     if not frappe.db.exists("DocType", "IoT Sensor Reading"):
         return {"error": "IoT Sensor Reading doctype not found"}
 

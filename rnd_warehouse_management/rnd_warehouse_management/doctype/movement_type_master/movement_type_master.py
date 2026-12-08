@@ -2,6 +2,7 @@
 # For license information, please see license.txt
 
 import frappe
+from rnd_warehouse_management.access import MOVEMENT_TYPE_READERS, require_roles
 from frappe.model.document import Document
 
 class MovementTypeMaster(Document):
@@ -77,6 +78,7 @@ def get_movement_type_details(movement_code):
     Returns:
         dict: Movement type details or None if not found
     """
+    require_roles(MOVEMENT_TYPE_READERS)
     if not movement_code:
         return None
     
@@ -109,6 +111,7 @@ def get_active_movement_types(category=None):
     Returns:
         list: List of active movement types
     """
+    require_roles(MOVEMENT_TYPE_READERS)
     filters = {"is_active": 1}
     if category:
         filters["category"] = category
@@ -135,6 +138,7 @@ def validate_movement_type_for_stock_entry(movement_code, stock_entry_data):
     Returns:
         dict: Validation result with status and message
     """
+    require_roles(MOVEMENT_TYPE_READERS)
     if not movement_code:
         return {
             "valid": False,

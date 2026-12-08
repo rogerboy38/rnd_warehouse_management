@@ -2,6 +2,7 @@
 # For license information, please see license.txt
 
 import frappe
+from rnd_warehouse_management.access import APPROVAL_RULE_READERS, require_roles
 from frappe.model.document import Document
 from frappe import _
 
@@ -43,6 +44,7 @@ class StockEntryApprovalRule(Document):
 @frappe.whitelist()
 def get_approval_rules_for_movement_type(movement_type, stock_entry_data=None):
 	"""Get all applicable approval rules for a movement type"""
+	require_roles(APPROVAL_RULE_READERS)
 	if not movement_type:
 		return []
 	
@@ -63,6 +65,7 @@ def get_approval_rules_for_movement_type(movement_type, stock_entry_data=None):
 @frappe.whitelist()
 def get_next_approvers(movement_type, current_level=0, stock_entry_data=None):
 	"""Get next approvers for a stock entry"""
+	require_roles(APPROVAL_RULE_READERS)
 	next_level = int(current_level) + 1
 	
 	# Get rules for next level

@@ -2,6 +2,7 @@
 # API module for RND Warehouse Management - provides get_material_status
 
 import frappe
+from rnd_warehouse_management.access import WORK_ORDER_READERS, require_roles
 from frappe import _
 
 
@@ -15,6 +16,7 @@ def get_material_status(work_order):
 
     Returns material availability status and completion percentage.
     """
+    require_roles(WORK_ORDER_READERS)
     try:
         if not work_order:
             return {
@@ -123,6 +125,7 @@ def get_work_order_summary(work_order):
     """
     Get a summary of Work Order with material and production status.
     """
+    require_roles(WORK_ORDER_READERS)
     try:
         wo = frappe.get_doc("Work Order", work_order)
 

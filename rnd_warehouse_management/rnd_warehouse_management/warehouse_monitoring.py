@@ -1,6 +1,7 @@
 """Phase 5.3: Warehouse Zone & Temperature Monitoring
 Zone management, temperature alerts, IoT sensor bridge"""
 import frappe
+from rnd_warehouse_management.access import WAREHOUSE_READERS, WAREHOUSE_WRITERS, require_roles
 from frappe.utils import now_datetime, nowdate, get_datetime, time_diff_in_seconds
 from frappe import _
 
@@ -31,6 +32,7 @@ def get_zone_warehouses(zone_type=None):
 @frappe.whitelist()
 def get_zone_status_summary():
     """Get summary of all warehouse zones with current status"""
+    require_roles(WAREHOUSE_READERS)
     zones = get_zone_warehouses()
     summary = {}
     for wh in zones:
@@ -196,6 +198,7 @@ def check_temperature_alerts():
 @frappe.whitelist()
 def configure_zone(warehouse, zone_type):
     """Quick configure a warehouse as a zone with defaults"""
+    require_roles(WAREHOUSE_WRITERS)
     if zone_type not in ZONE_DEFAULTS:
         frappe.throw(_(f"Invalid zone type: {zone_type}. Valid: {list(ZONE_DEFAULTS.keys())}"))
     wh = frappe.get_doc("Warehouse", warehouse)

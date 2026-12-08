@@ -2,6 +2,7 @@
 # For license information, please see license.txt
 
 import frappe
+from rnd_warehouse_management.access import AUDIT_LOG_READERS, AUDIT_LOG_WRITERS, require_roles
 from frappe.model.document import Document
 from frappe import _
 from frappe.utils import now_datetime, get_datetime
@@ -51,6 +52,7 @@ class StockEntryAuditLog(Document):
 @frappe.whitelist()
 def create_audit_log(stock_entry, event_type, **kwargs):
 	"""Create an audit log entry"""
+	require_roles(AUDIT_LOG_WRITERS)
 	audit_log = frappe.get_doc({
 		"doctype": "Stock Entry Audit Log",
 		"stock_entry": stock_entry,
@@ -75,6 +77,7 @@ def create_audit_log(stock_entry, event_type, **kwargs):
 @frappe.whitelist()
 def get_audit_trail(stock_entry, event_type=None):
 	"""Get audit trail for a stock entry"""
+	require_roles(AUDIT_LOG_READERS)
 	filters = {"stock_entry": stock_entry}
 	
 	if event_type:
@@ -95,6 +98,7 @@ def get_audit_trail(stock_entry, event_type=None):
 @frappe.whitelist()
 def get_approval_history(stock_entry):
 	"""Get approval history for a stock entry"""
+	require_roles(AUDIT_LOG_READERS)
 	audit_logs = frappe.get_all(
 		"Stock Entry Audit Log",
 		filters={
@@ -112,6 +116,7 @@ def get_approval_history(stock_entry):
 @frappe.whitelist()
 def get_field_change_history(stock_entry, field_name=None):
 	"""Get field change history for a stock entry"""
+	require_roles(AUDIT_LOG_READERS)
 	filters = {
 		"stock_entry": stock_entry,
 		"event_type": "Modified"
