@@ -1,7 +1,7 @@
 """TASKS-482 H.3: the fixed checks of a Movement Type Master, evaluated for one stock-entry data set.
 
 The checks are ordinary fields of the movement type (allowed source / target warehouses, required lot quality
-status, required signatures, approval threshold); nothing stored on a record is ever run. `evaluate_fixed_checks`
+status, required signatures, approval threshold) plus the named rule of H.4; nothing stored on a record is ever run. `evaluate_fixed_checks`
 returns {"passed": True} or the first refusal as one English and one Spanish sentence. It is NOT called from Stock
 Entry save or submit: the Stock Entry flow does not read Movement Type Master today, and wiring it belongs to the
 scan-to-move design. It is not whitelisted.
@@ -15,6 +15,10 @@ import json
 
 import frappe
 from frappe.utils import flt
+
+from rnd_warehouse_management.rnd_warehouse_management.doctype.movement_type_master import (
+    movement_type_rules,
+)
 
 NONE_EN, NONE_ES = "(none)", "(ninguno)"
 
@@ -151,6 +155,12 @@ def evaluate_fixed_checks(movement_type, stock_entry):
                 f"El total de {word_es} {_num(total)} de la entrada de almacén supera el umbral de aprobación "
                 f"{_num(threshold)} del tipo de movimiento {code} y la entrada no está aprobada.",
             )
+
+    name = mt.get("named_rule")
+    if name:
+        out = movement_type_rules.apply_named_rule(name, code, se, items)
+        if out:
+            return refused("named_rule", *out)
 
     return passed()
 
