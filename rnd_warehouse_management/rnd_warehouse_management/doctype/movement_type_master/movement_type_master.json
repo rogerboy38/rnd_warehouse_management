@@ -26,6 +26,19 @@
         "requires_target_warehouse",
         "section_break_18",
         "validation_rules",
+        "section_break_fixed_checks",
+        "allowed_source_warehouses",
+        "column_break_fixed_1",
+        "allowed_target_warehouses",
+        "section_break_fixed_2",
+        "required_lot_quality_status",
+        "requires_warehouse_supervisor_signature",
+        "requires_kitting_supervisor_signature",
+        "requires_supervisor_signature",
+        "requires_operator_signature",
+        "column_break_fixed_3",
+        "approval_threshold_basis",
+        "approval_threshold",
         "section_break_20",
         "is_active",
         "column_break_22",
@@ -143,6 +156,84 @@
             "read_only": 1
         },
         {
+            "collapsible": 1,
+            "description": "TASKS-482: fixed checks, evaluated by movement_type_checks.py. They have no effect until a movement type is applied to a Stock Entry (not wired yet).",
+            "fieldname": "section_break_fixed_checks",
+            "fieldtype": "Section Break",
+            "label": "Fixed Checks"
+        },
+        {
+            "description": "Empty: any source warehouse.",
+            "fieldname": "allowed_source_warehouses",
+            "fieldtype": "Table",
+            "label": "Allowed Source Warehouses",
+            "options": "Movement Type Warehouse"
+        },
+        {
+            "fieldname": "column_break_fixed_1",
+            "fieldtype": "Column Break"
+        },
+        {
+            "description": "Empty: any target warehouse.",
+            "fieldname": "allowed_target_warehouses",
+            "fieldtype": "Table",
+            "label": "Allowed Target Warehouses",
+            "options": "Movement Type Warehouse"
+        },
+        {
+            "fieldname": "section_break_fixed_2",
+            "fieldtype": "Section Break"
+        },
+        {
+            "description": "Every lot (batch) in the entry must carry this Batch quality status. Empty: no check.",
+            "fieldname": "required_lot_quality_status",
+            "fieldtype": "Select",
+            "label": "Required Lot Quality Status",
+            "options": "\nPassed"
+        },
+        {
+            "default": "0",
+            "fieldname": "requires_warehouse_supervisor_signature",
+            "fieldtype": "Check",
+            "label": "Requires Warehouse Supervisor Signature"
+        },
+        {
+            "default": "0",
+            "fieldname": "requires_kitting_supervisor_signature",
+            "fieldtype": "Check",
+            "label": "Requires Kitting Supervisor Signature"
+        },
+        {
+            "default": "0",
+            "fieldname": "requires_supervisor_signature",
+            "fieldtype": "Check",
+            "label": "Requires Supervisor Signature"
+        },
+        {
+            "default": "0",
+            "fieldname": "requires_operator_signature",
+            "fieldtype": "Check",
+            "label": "Requires Operator Signature"
+        },
+        {
+            "fieldname": "column_break_fixed_3",
+            "fieldtype": "Column Break"
+        },
+        {
+            "description": "Empty: no threshold. Replaces the approval rule's expression.",
+            "fieldname": "approval_threshold_basis",
+            "fieldtype": "Select",
+            "label": "Approval Threshold Basis",
+            "options": "\nQuantity\nValue"
+        },
+        {
+            "depends_on": "approval_threshold_basis",
+            "description": "Above this total (quantity or value of all rows) the entry must be Approved.",
+            "fieldname": "approval_threshold",
+            "fieldtype": "Float",
+            "label": "Approval Threshold"
+        },
+        {
             "fieldname": "section_break_20",
             "fieldtype": "Section Break",
             "label": "Status & Audit"
@@ -172,7 +263,7 @@
     ],
     "index_web_pages_for_search": 1,
     "links": [],
-    "modified": "2026-12-08 23:40:00",
+    "modified": "2026-12-08 23:45:00",
     "modified_by": "Administrator",
     "module": "RND Warehouse Management",
     "name": "Movement Type Master",
