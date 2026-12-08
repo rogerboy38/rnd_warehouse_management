@@ -17,6 +17,7 @@ Integration: RND Warehouse Management v1.0
 """
 
 import frappe
+from rnd_warehouse_management.access import STOCK_READERS, require_roles
 from frappe import _
 from frappe.utils import nowdate, now_datetime, flt, cint, add_days, date_diff, getdate
 from datetime import datetime, timedelta
@@ -37,6 +38,7 @@ def get_material_assessment_status(material_code):
     Returns:
         dict: Complete material assessment including zone status, availability, and work order impacts
     """
+    require_roles(STOCK_READERS)
     try:
         # Validate item exists
         if not frappe.db.exists("Item", material_code):
@@ -157,6 +159,7 @@ def get_inventory_turnover(warehouse, item_code=None, period_days=365):
     Returns:
         dict: Turnover analysis with ratios, classifications, and recommendations
     """
+    require_roles(STOCK_READERS)
     try:
         # Validate warehouse exists
         if not frappe.db.exists("Warehouse", warehouse):
@@ -319,6 +322,7 @@ def get_stock_aging_report(warehouse, days_threshold=30):
     Returns:
         dict: Detailed aging report with categories, values, and recommendations
     """
+    require_roles(STOCK_READERS)
     try:
         # Validate warehouse exists
         if not frappe.db.exists("Warehouse", warehouse):
@@ -521,6 +525,7 @@ def get_reorder_suggestions(warehouse):
     Returns:
         dict: Comprehensive reorder suggestions with priorities and calculations
     """
+    require_roles(STOCK_READERS)
     try:
         # Validate warehouse exists
         if not frappe.db.exists("Warehouse", warehouse):
@@ -755,6 +760,7 @@ def create_material_assessment_log(item_code, work_order=None, assessment_data=N
 @frappe.whitelist()
 def get_warehouse_summary_dashboard(warehouse):
     """Get comprehensive warehouse dashboard summary"""
+    require_roles(STOCK_READERS)
     try:
         result = {
             "warehouse": warehouse,
@@ -830,6 +836,7 @@ def get_warehouse_summary_dashboard(warehouse):
 @frappe.whitelist()
 def batch_update_material_assessments(warehouse=None):
     """Batch update material assessments for multiple items"""
+    require_roles(STOCK_READERS)
     try:
         # Get all active work orders
         filters = {"status": ["not in", ["Completed", "Stopped", "Cancelled"]]}

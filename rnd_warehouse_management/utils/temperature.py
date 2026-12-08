@@ -3,6 +3,7 @@ Temperature Management Utilities for Warehouse Management
 Best practices implementation for industrial temperature monitoring
 """
 import frappe
+from rnd_warehouse_management.access import WAREHOUSE_READERS, require_roles
 from frappe import _
 import re
 
@@ -204,6 +205,7 @@ class TemperatureManager:
 @frappe.whitelist()
 def validate_temperature_spec(spec):
     """API endpoint to validate temperature specification"""
+    require_roles(WAREHOUSE_READERS)
     parsed = TemperatureManager.parse_temperature_string(spec)
     
     if not parsed or ("type" not in parsed):
@@ -221,6 +223,7 @@ def validate_temperature_spec(spec):
 @frappe.whitelist()
 def auto_calculate_range(target, tolerance_percent, unit="°C"):
     """Calculate min/max from target and tolerance"""
+    require_roles(WAREHOUSE_READERS)
     target = float(target) if target else 0
     tolerance = float(tolerance_percent) if tolerance_percent else 0
     
@@ -230,6 +233,7 @@ def auto_calculate_range(target, tolerance_percent, unit="°C"):
 @frappe.whitelist()
 def check_temperature_alerts(warehouse_name):
     """Check if warehouse temperature needs attention"""
+    require_roles(WAREHOUSE_READERS)
     warehouse = frappe.get_doc("Warehouse", warehouse_name)
     
     if not warehouse.custom_is_temperature_controlled:

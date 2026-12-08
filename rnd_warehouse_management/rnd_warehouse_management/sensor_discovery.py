@@ -4,6 +4,7 @@ ERPNext API endpoints for RPi sensor auto-discovery and auto-integration.
 The RPi-side scripts call these APIs to register new sensors, update configs,
 and manage the sensor skill registry."""
 import frappe
+from rnd_warehouse_management.access import IOT_READERS, IOT_WRITERS, require_roles
 from frappe import _
 from frappe.utils import now_datetime
 import json
@@ -90,6 +91,7 @@ DEFAULT_SENSOR_REGISTRY = {
 @frappe.whitelist()
 def get_sensor_registry():
     """Return the complete sensor registry for RPi auto-discovery."""
+    require_roles(IOT_READERS)
     return DEFAULT_SENSOR_REGISTRY
 
 
@@ -97,6 +99,7 @@ def get_sensor_registry():
 def register_new_sensor(sensor_type, rpi_id=None, zone=None, config=None):
     """Register a newly discovered sensor from RPi.
     Adds the sensor type to IoT Sensor Reading options if not present."""
+    require_roles(IOT_WRITERS)
     if not sensor_type:
         frappe.throw(_("sensor_type is required"))
 
@@ -134,6 +137,7 @@ def register_new_sensor(sensor_type, rpi_id=None, zone=None, config=None):
 @frappe.whitelist()
 def validate_reading(sensor_type, value, field="temperature"):
     """Validate a sensor reading against the registry bounds."""
+    require_roles(IOT_READERS)
     registry = DEFAULT_SENSOR_REGISTRY
     value = float(value)
 
@@ -169,6 +173,7 @@ def validate_reading(sensor_type, value, field="temperature"):
 @frappe.whitelist()
 def get_sensor_health(sensor_type):
     """Get health/status info for a sensor type."""
+    require_roles(IOT_READERS)
     registry = DEFAULT_SENSOR_REGISTRY
 
     if sensor_type not in registry:
@@ -192,6 +197,7 @@ def get_sensor_health(sensor_type):
 @frappe.whitelist()
 def get_sensor_config_for_rpi(sensor_type=None):
     """Get sensor configuration optimized for RPi consumption."""
+    require_roles(IOT_READERS)
     registry = DEFAULT_SENSOR_REGISTRY
 
     if sensor_type:

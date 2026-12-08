@@ -2,6 +2,7 @@
 Connects IoT sensor data to manufacturing pipeline for real-time quality decisions.
 Links Work Orders to zone sensors, quality rules engine, batch quality scoring."""
 import frappe
+from rnd_warehouse_management.access import IOT_READERS, WORK_ORDER_READERS, WORK_ORDER_WRITERS, require_roles
 from frappe import _
 from frappe.utils import now_datetime, add_to_date, flt
 import json
@@ -62,6 +63,7 @@ DEFAULT_QUALITY_RULES = {
 @frappe.whitelist()
 def get_active_work_orders_for_zone(zone=None):
     """Get active Work Orders linked to a warehouse zone."""
+    require_roles(WORK_ORDER_READERS)
     if not frappe.db.exists("DocType", "Work Order"):
         return []
 
@@ -81,6 +83,7 @@ def get_active_work_orders_for_zone(zone=None):
 @frappe.whitelist()
 def get_zone_sensors_for_work_order(work_order_name):
     """Get sensor readings from the zone where a Work Order is active."""
+    require_roles(WORK_ORDER_READERS)
     if not frappe.db.exists("DocType", "Work Order"):
         return {"error": "Work Order doctype not found"}
 
@@ -121,6 +124,7 @@ def get_zone_sensors_for_work_order(work_order_name):
 @frappe.whitelist()
 def evaluate_quality_reading(parameter, value, rules=None):
     """Evaluate a single sensor reading against quality rules."""
+    require_roles(IOT_READERS)
     value = float(value)
     if rules is None:
         rules = DEFAULT_QUALITY_RULES
@@ -165,6 +169,7 @@ def evaluate_quality_reading(parameter, value, rules=None):
 def evaluate_production_quality(readings=None):
     """Evaluate overall production quality from multiple sensor readings.
     readings: list of {"parameter": str, "value": float}"""
+    require_roles(IOT_READERS)
     if readings is None:
         readings = []
     elif isinstance(readings, str):
@@ -214,6 +219,7 @@ def evaluate_production_quality(readings=None):
 @frappe.whitelist()
 def calculate_batch_quality_score(batch_id, sensor_readings=None):
     """Calculate quality score for a batch based on sensor data during production."""
+    require_roles(IOT_READERS)
     if not batch_id:
         return {"error": "batch_id is required"}
 
@@ -250,6 +256,7 @@ def calculate_batch_quality_score(batch_id, sensor_readings=None):
 @frappe.whitelist()
 def log_process_deviation(work_order, parameter, value, level, message=None):
     """Log a process deviation for tracking and reporting."""
+    require_roles(WORK_ORDER_WRITERS)
     value = float(value)
     deviation = {
         "work_order": work_order,
@@ -280,6 +287,7 @@ def log_process_deviation(work_order, parameter, value, level, message=None):
 @frappe.whitelist()
 def get_production_status(work_order_name=None):
     """Get production status with live sensor data for Raven @ai queries."""
+    require_roles(WORK_ORDER_READERS)
     if not frappe.db.exists("DocType", "Work Order"):
         return {"error": "Work Order doctype not found"}
 
@@ -318,4 +326,5 @@ def get_production_status(work_order_name=None):
 @frappe.whitelist()
 def get_quality_rules():
     """Return quality rules configuration."""
+    require_roles(IOT_READERS)
     return DEFAULT_QUALITY_RULES

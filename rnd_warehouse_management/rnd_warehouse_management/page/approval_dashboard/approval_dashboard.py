@@ -1,4 +1,5 @@
 import frappe
+from rnd_warehouse_management.access import APPROVAL_DASHBOARD_ROLES, require_roles
 import json
 from frappe import _
 from frappe.utils import nowdate, add_days, get_datetime
@@ -6,6 +7,7 @@ from frappe.utils import nowdate, add_days, get_datetime
 @frappe.whitelist()
 def get_dashboard_data(filters=None):
 	"""Get approval dashboard data"""
+	require_roles(APPROVAL_DASHBOARD_ROLES)
 	if filters and isinstance(filters, str):
 		filters = json.loads(filters)
 	if not filters:
@@ -198,6 +200,7 @@ def get_approval_statistics(user):
 @frappe.whitelist()
 def bulk_approve(stock_entry_names, comments=None):
 	"""Bulk approve multiple stock entries"""
+	require_roles(APPROVAL_DASHBOARD_ROLES)
 	if isinstance(stock_entry_names, str):
 		import json
 		stock_entry_names = json.loads(stock_entry_names)
@@ -226,6 +229,7 @@ def bulk_approve(stock_entry_names, comments=None):
 @frappe.whitelist()
 def get_movement_types_for_filter():
 	"""Get available movement types for filtering"""
+	require_roles(APPROVAL_DASHBOARD_ROLES)
 	movement_types = frappe.get_all(
 		"Movement Type Master",
 		filters={"is_active": 1, "requires_approval": 1},

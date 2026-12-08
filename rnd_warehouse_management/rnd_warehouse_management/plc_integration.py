@@ -2,6 +2,7 @@
 ERPNext-side integration for Allen Bradley PLC sensors.
 Register mapping, calibration, alarm forwarding, combined dashboard."""
 import frappe
+from rnd_warehouse_management.access import IOT_READERS, IOT_WRITERS, require_roles
 from frappe import _
 from frappe.utils import now_datetime, add_to_date
 import json
@@ -106,24 +107,28 @@ DEFAULT_PLC_ALARMS = {
 @frappe.whitelist()
 def get_plc_register_map():
     """Return the PLC register map for RPi plc_reader.py."""
+    require_roles(IOT_READERS)
     return DEFAULT_PLC_REGISTER_MAP
 
 
 @frappe.whitelist()
 def get_plc_config():
     """Return PLC connection configuration."""
+    require_roles(IOT_READERS)
     return DEFAULT_PLC_CONFIG
 
 
 @frappe.whitelist()
 def get_plc_alarms():
     """Return PLC alarm thresholds."""
+    require_roles(IOT_READERS)
     return DEFAULT_PLC_ALARMS
 
 
 @frappe.whitelist()
 def convert_raw_to_engineering(sensor_type, raw_value):
     """Convert raw PLC register value to engineering units."""
+    require_roles(IOT_READERS)
     raw_value = float(raw_value)
     if sensor_type not in DEFAULT_PLC_REGISTER_MAP:
         return {"error": f"Unknown PLC sensor type: {sensor_type}"}
@@ -146,6 +151,7 @@ def convert_raw_to_engineering(sensor_type, raw_value):
 @frappe.whitelist()
 def check_plc_alarm(sensor_type, value):
     """Check if a PLC reading triggers warning or critical alarm."""
+    require_roles(IOT_READERS)
     value = float(value)
     if sensor_type not in DEFAULT_PLC_ALARMS:
         return {"alarm_level": "none", "sensor_type": sensor_type, "value": value}
@@ -171,6 +177,7 @@ def check_plc_alarm(sensor_type, value):
 def forward_plc_alarm(sensor_type, value, alarm_level, message=None):
     """Forward a PLC alarm to ERPNext as a log entry.
     In production this would create an ERPNext alert and notify via Raven."""
+    require_roles(IOT_WRITERS)
     value = float(value)
     log_entry = {
         "sensor_type": sensor_type,
@@ -193,12 +200,14 @@ def forward_plc_alarm(sensor_type, value, alarm_level, message=None):
 @frappe.whitelist()
 def get_plc_sensor_types():
     """Return list of all PLC sensor types for IoT Sensor Reading doctype."""
+    require_roles(IOT_READERS)
     return list(DEFAULT_PLC_REGISTER_MAP.keys())
 
 
 @frappe.whitelist()
 def get_combined_dashboard():
     """Get combined dashboard showing both Arduino and PLC sensors."""
+    require_roles(IOT_READERS)
     if not frappe.db.exists("DocType", "IoT Sensor Reading"):
         return {"error": "IoT Sensor Reading doctype not found"}
 
@@ -244,6 +253,7 @@ def get_combined_dashboard():
 @frappe.whitelist()
 def validate_plc_connection_config(ip_address, port=502, protocol="ModbusTCP"):
     """Validate PLC connection parameters (does not actually connect)."""
+    require_roles(IOT_READERS)
     errors = []
     port = int(port)
 

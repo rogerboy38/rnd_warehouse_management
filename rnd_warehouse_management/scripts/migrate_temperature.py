@@ -1,4 +1,5 @@
 import frappe
+from rnd_warehouse_management.access import SYSTEM_MANAGERS, require_roles
 import re  # We'll need re for parsing
 
 # Simplified TemperatureManager class since we can't import from utils
@@ -126,5 +127,6 @@ def migrate_all_warehouse_temperatures():
 @frappe.whitelist()
 def run_migration():
     """API endpoint to run migration"""
+    require_roles(SYSTEM_MANAGERS)
     result = migrate_all_warehouse_temperatures()
     return result

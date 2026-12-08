@@ -1,4 +1,5 @@
 import frappe
+from rnd_warehouse_management.access import WORK_ORDER_READERS, WORK_ORDER_WRITERS, require_roles
 from frappe import _
 from frappe.utils import nowdate, now_datetime, flt
 
@@ -158,6 +159,7 @@ def refresh_zone_fields(work_order, force_stamp=False):
 @frappe.whitelist()
 def update_work_order_zone_status(work_order_name):
 	"""API endpoint to manually update Work Order zone status (no save; see refresh_zone_fields)"""
+	require_roles(WORK_ORDER_WRITERS)
 	try:
 		work_order = frappe.get_doc("Work Order", work_order_name, check_permission="read")
 		refresh_zone_fields(work_order, force_stamp=True)
@@ -176,6 +178,7 @@ def update_work_order_zone_status(work_order_name):
 @frappe.whitelist()
 def get_work_order_material_status(work_order_name):
 	"""API endpoint to get detailed material status for a Work Order"""
+	require_roles(WORK_ORDER_READERS)
 	try:
 		work_order = frappe.get_doc("Work Order", work_order_name)
 		
