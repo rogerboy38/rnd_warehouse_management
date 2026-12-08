@@ -4,13 +4,6 @@
 frappe.ui.form.on('Stock Entry Approval Rule', {
 	refresh: function(frm) {
 		if (!frm.is_new()) {
-			// Add button to test conditional logic
-			if (frm.doc.conditional_logic) {
-				frm.add_custom_button(__('Test Conditional Logic'), function() {
-					test_conditional_logic(frm);
-				});
-			}
-			
 			// Add button to view applicable stock entries
 			frm.add_custom_button(__('View Applicable Stock Entries'), function() {
 				view_applicable_stock_entries(frm);
@@ -88,33 +81,6 @@ function get_suggested_role(authorization_level) {
 	};
 	
 	return role_mapping[authorization_level] || 'Stock User';
-}
-
-function test_conditional_logic(frm) {
-	let sample_data = prompt('Enter sample Stock Entry data (JSON format)');
-	
-	if (!sample_data) {
-		return;
-	}
-	
-	try {
-		let data = JSON.parse(sample_data);
-		
-		frappe.call({
-			method: 'rnd_warehouse_management.rnd_warehouse_management.doctype.stock_entry_approval_rule.stock_entry_approval_rule.evaluate_conditional_logic',
-			args: {
-				conditional_logic: frm.doc.conditional_logic,
-				stock_entry_data: data
-			},
-			callback: function(r) {
-				if (r.message) {
-					frappe.msgprint(__('Conditional logic evaluates to: {0}', [r.message ? 'True' : 'False']));
-				}
-			}
-		});
-	} catch (e) {
-		frappe.msgprint(__('Invalid JSON format'));
-	}
 }
 
 function view_applicable_stock_entries(frm) {

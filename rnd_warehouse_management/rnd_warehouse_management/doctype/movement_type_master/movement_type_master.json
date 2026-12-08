@@ -137,8 +137,10 @@
         {
             "fieldname": "validation_rules",
             "fieldtype": "Code",
+            "hidden": 1,
             "label": "Custom Validation Rules (Python)",
-            "options": "Python"
+            "options": "Python",
+            "read_only": 1
         },
         {
             "fieldname": "section_break_20",
@@ -170,7 +172,7 @@
     ],
     "index_web_pages_for_search": 1,
     "links": [],
-    "modified": "2025-10-20 06:00:00",
+    "modified": "2026-12-08 23:40:00",
     "modified_by": "Administrator",
     "module": "RND Warehouse Management",
     "name": "Movement Type Master",

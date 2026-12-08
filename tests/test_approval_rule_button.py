@@ -131,8 +131,8 @@ class TestTheFixIsNotALikeOnThisSelect(unittest.TestCase):
 
     def test_the_other_javascript_of_the_file_is_untouched(self):
         src = open(JS, encoding="utf8").read()
-        for needle in ("test_conditional_logic(frm)", "get_movement_type_details_for_ui", "evaluate_conditional_logic",
-                       "View Applicable Stock Entries"):
+        # TASKS-482 H.1 removed the "Test Conditional Logic" button and its call to evaluate_conditional_logic
+        for needle in ("get_movement_type_details_for_ui", "View Applicable Stock Entries"):
             self.assertIn(needle, src)
 
 
