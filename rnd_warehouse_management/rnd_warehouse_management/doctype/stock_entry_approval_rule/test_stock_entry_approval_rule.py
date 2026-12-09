@@ -94,7 +94,7 @@ class TestStockEntryApprovalRule(unittest.TestCase):
 		})
 		rule.insert()
 		
-		self.assertEqual(rule.conditional_logic, "stock_entry.total_value > 10000")
+		self.assertIsNone(rule.conditional_logic)  # TASKS-482 H.1: validate() empties the retired field
 	
 	def test_invalid_conditional_logic(self):
 		"""TASKS-482 H.1: the text is never compiled or run, so even invalid Python saves (the field is hidden and read-only)"""

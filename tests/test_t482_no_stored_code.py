@@ -154,24 +154,117 @@ class TestApprovalRuleTextIsNeverEvaluated(Probe):
         )
 
 
+class TestASaveNeverStoresTheRetiredText(unittest.TestCase):
+    """REST and data import bypass the hidden/read-only flags; validate() empties the field on every save."""
+
+    def fake(self, **fields):
+        doc = mock.Mock(**fields)
+        doc.approval_level = 1
+        return doc
+
+    def test_movement_type_master_validate_empties_validation_rules(self):
+        doc = self.fake(validation_rules=EXEC_TEXT)
+        mtm.MovementTypeMaster.validate(doc)
+        self.assertIsNone(doc.validation_rules)
+        doc.validate_movement_code.assert_called_once_with()
+
+    def test_approval_rule_validate_empties_conditional_logic(self):
+        doc = self.fake(conditional_logic=EVAL_TEXT)
+        sear.StockEntryApprovalRule.validate(doc)
+        self.assertIsNone(doc.conditional_logic)
+        doc.validate_unique_rule.assert_called_once_with()
+
+
 class TestNoExecutionPrimitiveInTheApp(unittest.TestCase):
     BANNED_NAMES = {"exec", "eval", "compile", "safe_exec", "safe_eval", "__import__"}
-    BANNED_ATTRS = {"safe_exec", "safe_eval", "get_attr"}
+    BANNED_ATTRS = {"exec", "eval", "compile", "safe_exec", "safe_eval"}
+    # frappe.<these>(first, ...) only with a literal first argument (no name read from a record or a request)
+    LITERAL_FIRST_ARG = {"render_template", "call", "get_attr"}
 
-    def test_no_exec_eval_compile_or_safe_exec_call_in_any_python_file_of_the_app(self):
+    @staticmethod
+    def string_constants(tree):
+        """Names (module or class level) assigned a plain string literal in this file."""
+        out = set()
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant):
+                if isinstance(n.value.value, str):
+                    out |= {t.id for t in n.targets if isinstance(t, ast.Name)}
+        return out
+
+    @staticmethod
+    def is_literal(node, constants):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return True
+        if isinstance(
+            node, ast.JoinedStr
+        ):  # f"{self._API}.name": only string constants of this file inside
+            for v in node.values:
+                if isinstance(v, ast.Constant):
+                    continue
+                x = v.value
+                if isinstance(x, ast.Name) and x.id in constants:
+                    continue
+                if (
+                    isinstance(x, ast.Attribute)
+                    and isinstance(x.value, ast.Name)
+                    and x.value.id in ("self", "cls")
+                    and x.attr in constants
+                ):
+                    continue
+                return False
+            return True
+        return False
+
+    def scan(self):
         hits = []
         for path in app_files(".py"):
+            rel = os.path.relpath(path, ROOT)
             tree = ast.parse(open(path, encoding="utf8").read(), path)
+            constants = self.string_constants(tree)
             for n in ast.walk(tree):
-                if isinstance(n, ast.Call):
+                if isinstance(n, ast.Name) and n.id in self.BANNED_NAMES:
+                    hits.append((rel, n.lineno, n.id))
+                elif isinstance(n, ast.Attribute) and n.attr in self.BANNED_ATTRS:
+                    hits.append((rel, n.lineno, ast.unparse(n)))
+                elif isinstance(n, ast.ImportFrom) and (
+                    (n.module or "").startswith("frappe.utils.safe_exec")
+                    or any(a.name in ("safe_exec", "safe_eval") for a in n.names)
+                ):
+                    hits.append((rel, n.lineno, ast.unparse(n)))
+                elif isinstance(n, ast.Import) and any(
+                    a.name.startswith("frappe.utils.safe_exec") for a in n.names
+                ):
+                    hits.append((rel, n.lineno, ast.unparse(n)))
+                elif isinstance(n, ast.Call):
                     f = n.func
-                    if (isinstance(f, ast.Name) and f.id in self.BANNED_NAMES) or (
-                        isinstance(f, ast.Attribute) and f.attr in self.BANNED_ATTRS
-                    ):
-                        hits.append(
-                            (os.path.relpath(path, ROOT), n.lineno, ast.unparse(f))
+                    if (
+                        isinstance(f, ast.Name)
+                        and f.id == "getattr"
+                        and len(n.args) > 1
+                        and not (
+                            isinstance(n.args[1], ast.Constant)
+                            and n.args[1].value not in self.BANNED_ATTRS
                         )
-        self.assertEqual(hits, [])
+                        and not (
+                            rel.endswith("utils.py")
+                            and ast.unparse(n) == "getattr(doc, field_name)"
+                        )
+                    ):
+                        hits.append((rel, n.lineno, ast.unparse(n)))
+                    if (
+                        isinstance(f, ast.Attribute)
+                        and f.attr in self.LITERAL_FIRST_ARG
+                        and isinstance(f.value, ast.Name)
+                        and f.value.id == "frappe"
+                        and not (n.args and self.is_literal(n.args[0], constants))
+                    ):
+                        hits.append((rel, n.lineno, ast.unparse(n)[:80]))
+        return hits
+
+    def test_no_execution_primitive_or_dynamic_call_target_in_any_python_file_of_the_app(
+        self,
+    ):
+        self.assertEqual(self.scan(), [])
 
     def test_the_test_buttons_and_their_server_names_are_gone_from_every_file(self):
         needles = (

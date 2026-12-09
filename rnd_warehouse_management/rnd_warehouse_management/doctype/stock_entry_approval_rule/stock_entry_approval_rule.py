@@ -11,6 +11,8 @@ class StockEntryApprovalRule(Document):
 	
 	def validate(self):
 		"""Validate the approval rule"""
+		# TASKS-482 H.1: retired field; a save (form, REST, data import) never stores text in it
+		self.conditional_logic = None
 		self.validate_approval_level()
 		self.validate_unique_rule()
 	
