@@ -118,12 +118,16 @@ class TestTheThresholdIsRequiredOnSave(unittest.TestCase):
         doc = self.save(approval_threshold_basis="Quantity", approval_threshold="5")
         self.assertEqual(doc.approval_threshold, "5")
 
-    def test_a_negative_threshold_is_accepted_as_today(self):
-        # pinned current behaviour: refusing negatives is not in the ruling (left as a point for ruling)
-        for threshold in (-1, "-1"):
-            doc = self.save(
-                approval_threshold_basis="Value", approval_threshold=threshold
-            )
+    def test_a_negative_threshold_is_refused_like_zero(self):
+        # TASKS-482c ruling 1: number or text, the same sentence as empty or 0
+        for threshold in (-1, -0.5, "-1", " -2.5 "):
+            with self.subTest(threshold=threshold):
+                self.assert_refused("Quantity", "Cantidad", threshold)
+                self.assert_refused("Value", "Valor", threshold)
+
+    def test_the_smallest_positive_threshold_saves(self):
+        for threshold in (0.001, "0.001"):
+            doc = self.save(approval_threshold_basis="Value", approval_threshold=threshold)
             self.assertEqual(doc.approval_threshold, threshold)
 
 
