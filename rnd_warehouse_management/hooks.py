@@ -128,7 +128,7 @@ scheduler_events = {
 
 after_install = "rnd_warehouse_management.install.after_install"
 # 2.2.0: map existing Work Orders to "Work Order Scheduling" (runs after sync_fixtures; idempotent)
-# 2.4.0 (TASKS-482b ruling 1): create the IoT roles when missing (idempotent; also called by after_install)
+# 2.4.1 (TASKS-482b ruling 1): create the IoT roles when missing (idempotent; also called by after_install)
 after_migrate = [
     "rnd_warehouse_management.rnd_warehouse_management.workflow_utils.after_migrate_work_order_workflow",
     "rnd_warehouse_management.install.ensure_app_roles",

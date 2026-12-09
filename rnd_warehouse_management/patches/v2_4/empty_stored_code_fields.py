@@ -2,8 +2,8 @@
 
 `Movement Type Master.validation_rules` (was run with exec) and `Stock Entry Approval Rule.conditional_logic` (was run
 with eval) are hidden and read-only now and nothing reads them. Any value still stored is set to NULL so no text that
-was meant as code stays on a record. patches.txt has no sections, so Frappe runs this patch BEFORE the schema sync
-(old format = pre_model_sync): the columns are still those of the previous version, which is all this patch needs.
+was meant as code stays on a record. It is listed under [pre_model_sync] in patches.txt, so Frappe runs it BEFORE the schema sync
+(TASKS-482d ruling 2): the columns are still those of the previous version, which is all this patch needs.
 Expected count on every known site: 0. Idempotent: a second run empties 0.
 """
 

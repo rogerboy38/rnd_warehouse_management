@@ -401,5 +401,18 @@ class TestNoFeaturePathIsAWhitelistedFunction(unittest.TestCase):
         )
 
 
+class TestAfterMigrateKeepsBothEntries(unittest.TestCase):
+    """Second read: the 482b change rewrote the after_migrate list; the line's 2.2.0 workflow entry must stay."""
+
+    def test_after_migrate_is_exactly_the_two_entries(self):
+        self.assertEqual(
+            hooks.after_migrate,
+            [
+                "rnd_warehouse_management.rnd_warehouse_management.workflow_utils.after_migrate_work_order_workflow",
+                "rnd_warehouse_management.install.ensure_app_roles",
+            ],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
