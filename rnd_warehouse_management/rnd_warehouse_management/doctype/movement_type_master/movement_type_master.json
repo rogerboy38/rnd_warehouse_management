@@ -232,7 +232,8 @@
             "description": "Above this total (quantity or value of all rows) the entry must be Approved.",
             "fieldname": "approval_threshold",
             "fieldtype": "Float",
-            "label": "Approval Threshold"
+            "label": "Approval Threshold",
+            "mandatory_depends_on": "approval_threshold_basis"
         },
         {
             "description": "TASKS-482: a rule implemented in this app's code (movement_type_rules.py); the record stores only its name. Empty: no rule.",
@@ -271,7 +272,7 @@
     ],
     "index_web_pages_for_search": 1,
     "links": [],
-    "modified": "2026-12-08 23:50:00",
+    "modified": "2026-12-09 00:10:00",
     "modified_by": "Administrator",
     "module": "RND Warehouse Management",
     "name": "Movement Type Master",
