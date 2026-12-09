@@ -359,9 +359,53 @@ class TestEveryWhitelistedFunctionIsDeclared(unittest.TestCase):
 
 
 class TestRequireRoles(unittest.TestCase):
-    def call(self, user_roles, roles):
-        with mock.patch.object(frappe, "get_roles", return_value=user_roles):
+    def call(self, user_roles, roles, msgprint=None):
+        self.msgprint = msgprint or mock.Mock()
+        with (
+            mock.patch.object(frappe, "get_roles", return_value=user_roles),
+            mock.patch.object(frappe, "msgprint", self.msgprint),
+        ):
             return access.require_roles(roles)
+
+    def test_a_refusal_queues_exactly_one_message_with_the_sentence(self):
+        with self.assertRaises(frappe.PermissionError) as cm:
+            self.call(["All", "Accounts User"], access.MOVEMENT_TYPE_READERS)
+        self.msgprint.assert_called_once_with(
+            str(cm.exception), title="Not permitted / No permitido", indicator="red"
+        )
+        self.assertIn("No tiene un rol", self.msgprint.call_args.args[0])
+
+    def test_a_pass_queues_no_message(self):
+        self.call(["All", "Stock User"], access.MOVEMENT_TYPE_READERS)
+        self.msgprint.assert_not_called()
+
+    def test_the_refusal_still_raises_when_the_message_cannot_be_shown(self):
+        for exc in (
+            RuntimeError("no request"),
+            frappe.ValidationError("x"),
+            AttributeError("message_log"),
+        ):
+            with self.assertRaises(frappe.PermissionError):
+                self.call(
+                    ["Guest"], access.IOT_READERS, msgprint=mock.Mock(side_effect=exc)
+                )
+
+    def test_the_real_msgprint_reads_nothing_from_the_database(self):
+        db = mock.Mock()
+        log = []
+        with (
+            mock.patch.object(frappe, "get_roles", return_value=["Guest"]),
+            mock.patch.object(frappe, "db", db, create=True),
+            mock.patch.object(frappe, "message_log", log, create=True),
+            mock.patch.object(frappe, "flags", frappe._dict(), create=True),
+        ):
+            with self.assertRaises(frappe.PermissionError):
+                access.require_roles(access.SYSTEM_MANAGERS)
+        self.assertEqual(db.mock_calls, [])
+        self.assertEqual(len(log), 1)
+        self.assertEqual(
+            (log[0].title, log[0].indicator), ("Not permitted / No permitido", "red")
+        )
 
     def test_a_user_with_one_of_the_roles_passes(self):
         self.assertIsNone(
@@ -395,7 +439,13 @@ class TestEveryFunctionRefusesBeforeAnyRead(unittest.TestCase):
         return [r for r in OUTSIDER_POOL if r not in roles]
 
     def test_each_outsider_role_alone_is_refused_by_every_class_without_it(self):
-        db, get_doc, get_all = mock.Mock(), mock.Mock(), mock.Mock()
+        db, get_doc, get_all, msgprint = (
+            mock.Mock(),
+            mock.Mock(),
+            mock.Mock(),
+            mock.Mock(),
+        )
+        refusals = 0
         admitted = []
         for module, fs in DECLARED.items():
             mod = importlib.import_module(module)
@@ -416,10 +466,12 @@ class TestEveryFunctionRefusesBeforeAnyRead(unittest.TestCase):
                         mock.patch.object(frappe, "get_doc", get_doc),
                         mock.patch.object(frappe, "get_all", get_all),
                         mock.patch.object(frappe, "get_list", get_all),
+                        mock.patch.object(frappe, "msgprint", msgprint),
                     ):
                         try:
                             fn(*args)
                         except frappe.PermissionError:
+                            refusals += 1
                             continue
                         except Exception:  # noqa: BLE001
                             pass
@@ -428,9 +480,19 @@ class TestEveryFunctionRefusesBeforeAnyRead(unittest.TestCase):
         self.assertEqual(
             (db.mock_calls, get_doc.mock_calls, get_all.mock_calls), ([], [], [])
         )
+        self.assertEqual(
+            msgprint.call_count, refusals
+        )  # one queued sentence per refusal
+        self.assertTrue(refusals)
 
     def test_each_one_raises_permission_error_and_touches_no_data(self):
-        db, get_doc, get_all = mock.Mock(), mock.Mock(), mock.Mock()
+        db, get_doc, get_all, msgprint = (
+            mock.Mock(),
+            mock.Mock(),
+            mock.Mock(),
+            mock.Mock(),
+        )
+        refusals = 0
         missing = []
         for module, fs in DECLARED.items():
             mod = importlib.import_module(module)
@@ -450,10 +512,12 @@ class TestEveryFunctionRefusesBeforeAnyRead(unittest.TestCase):
                     mock.patch.object(frappe, "get_doc", get_doc),
                     mock.patch.object(frappe, "get_all", get_all),
                     mock.patch.object(frappe, "get_list", get_all),
+                    mock.patch.object(frappe, "msgprint", msgprint),
                 ):
                     try:
                         fn(*args)
                     except frappe.PermissionError:
+                        refusals += 1
                         continue
                     except Exception as e:  # noqa: BLE001
                         missing.append((module, name, type(e).__name__))
@@ -463,6 +527,10 @@ class TestEveryFunctionRefusesBeforeAnyRead(unittest.TestCase):
         self.assertEqual(
             (db.mock_calls, get_doc.mock_calls, get_all.mock_calls), ([], [], [])
         )
+        self.assertEqual(
+            msgprint.call_count, refusals
+        )  # one queued sentence per refusal
+        self.assertTrue(refusals)
 
     def test_the_three_entry_points_let_their_readers_in(self):
         for module, name in ENTRY_POINTS:
