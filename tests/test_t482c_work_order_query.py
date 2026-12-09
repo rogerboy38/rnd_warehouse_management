@@ -87,6 +87,13 @@ class TestTheUserNameIsEscaped(unittest.TestCase):
                 )
                 self.assertNotIn("'1'='1", outside)
 
+    def test_a_percent_in_the_name_is_doubled_for_the_parameterised_query(self):
+        # second read: Frappe 16 runs list queries with a params dict, so the driver turns '%%' back into '%';
+        # the default percent=True of frappe.db.escape is what core's own ToDo and Note hooks use
+        sql = self.condition("a%b@example.invalid")
+        self.assertIn("'a%%b@example.invalid'", sql)
+        self.assertEqual(sql % {}, "(`tabWork Order`.owner = 'a%b@example.invalid' OR `tabWork Order`.docstatus = 1)")
+
     def test_the_session_user_is_escaped_when_no_user_is_given(self):
         frappe.session.user = QUOTED
         sql = self.condition(None)

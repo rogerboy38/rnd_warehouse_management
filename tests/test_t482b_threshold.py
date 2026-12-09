@@ -126,9 +126,17 @@ class TestTheThresholdIsRequiredOnSave(unittest.TestCase):
                 self.assert_refused("Value", "Valor", threshold)
 
     def test_the_smallest_positive_threshold_saves(self):
-        for threshold in (0.001, "0.001"):
-            doc = self.save(approval_threshold_basis="Value", approval_threshold=threshold)
-            self.assertEqual(doc.approval_threshold, threshold)
+        for threshold in (0.001, "0.001", 0.0005, "1e-9", 0.000000001):
+            with self.subTest(threshold=threshold):
+                doc = self.save(approval_threshold_basis="Value", approval_threshold=threshold)
+                self.assertEqual(doc.approval_threshold, threshold)
+
+    def test_nan_inf_and_values_the_column_rounds_to_zero_are_refused(self):
+        # second read: nan/inf would fail at the database with a raw error; below 1e-9 the decimal(21,9) column
+        # stores 0, the state the ruling forbids
+        for threshold in ("nan", "inf", "-inf", float("nan"), float("inf"), "1e-10", 0.0000000004, "abc"):
+            with self.subTest(threshold=threshold):
+                self.assert_refused("Quantity", "Cantidad", threshold)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 # Copyright (c) 2025, MiniMax Agent and contributors
 # For license information, please see license.txt
 
+import math
+
 import frappe
 from rnd_warehouse_management.access import MOVEMENT_TYPE_READERS, require_roles
 from frappe.model.document import Document
@@ -64,8 +66,11 @@ class MovementTypeMaster(Document):
         """TASKS-482b ruling 3: a threshold basis needs a threshold. Empty, None and 0 count as no threshold (a
         threshold of 0 is not meaningful); refused on every save, so REST and data import are covered too. flt():
         validate() runs before Frappe casts the Float, so text such as "0" or "0.0" must count as 0 too.
-        TASKS-482c ruling 1: a negative threshold (number or text) is refused the same way."""
-        if self.approval_threshold_basis and frappe.utils.flt(self.approval_threshold) <= 0:
+        TASKS-482c ruling 1: a negative threshold (number or text) is refused the same way. Second read: "nan" and
+        "inf" are refused too (the database cannot store them), and so is a value that the decimal(21,9) column would
+        round to 0 (Python's round to 9 places; frappe's own rounding needs System Settings)."""
+        threshold = frappe.utils.flt(self.approval_threshold)
+        if self.approval_threshold_basis and not (math.isfinite(threshold) and round(threshold, 9) > 0):
             frappe.throw(
                 "Movement type {0} has an approval threshold basis ({1}) but no approval threshold: enter the "
                 "threshold or clear the basis. / El tipo de movimiento {0} tiene una base de umbral de aprobación "
