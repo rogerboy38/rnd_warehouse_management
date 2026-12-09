@@ -110,6 +110,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.db = mock.Mock()
         self.db.get_value.side_effect = get_value
+        self.db.has_column.return_value = True
         self.probe = mock.Mock()
         for target, name, new in (
             (frappe, "db", self.db),
@@ -220,7 +221,7 @@ class TestLotQualityStatus(Base):
             self.run_checks(self.MT, {"items": items}),
             "lot_quality_status",
             "Lot LOT-HOLD has quality status On Hold, and movement type 311 requires Passed.",
-            "El lote LOT-HOLD tiene estado de calidad On Hold y el tipo de movimiento 311 requiere Passed.",
+            "El lote LOT-HOLD tiene estado de calidad En espera y el tipo de movimiento 311 requiere Aprobado.",
         )
 
     def test_a_lot_without_status_is_refused(self):
@@ -229,7 +230,7 @@ class TestLotQualityStatus(Base):
             self.run_checks(self.MT, {"items": items}),
             "lot_quality_status",
             "Lot LOT-NONE has quality status (none), and movement type 311 requires Passed.",
-            "El lote LOT-NONE tiene estado de calidad (ninguno) y el tipo de movimiento 311 requiere Passed.",
+            "El lote LOT-NONE tiene estado de calidad (ninguno) y el tipo de movimiento 311 requiere Aprobado.",
         )
 
     def test_lots_in_a_serial_and_batch_bundle_are_read(self):
@@ -322,7 +323,112 @@ class TestApprovalThreshold(Base):
         self.assertTrue(self.run_checks({"approval_threshold": 0})["passed"])
 
 
+class TestSecondReadMultiRowAndApproval(Base):
+    """Second-read findings 1, 2 and 8: every row counts, the shipped workflow's state approves."""
+
+    TWO_ROWS_QTY = [
+        {"item_code": "RM-1", "qty": 6, "amount": 300},
+        {"item_code": "RM-2", "qty": 6, "amount": 300},
+    ]
+
+    def test_the_warehouse_of_every_row_is_checked(self):
+        for table, row_field in (
+            ("allowed_source_warehouses", "s_warehouse"),
+            ("allowed_target_warehouses", "t_warehouse"),
+        ):
+            allowed = "Stores - X" if row_field == "s_warehouse" else "Line 1 - X"
+            items = [
+                {
+                    "item_code": "RM-1",
+                    "qty": 1,
+                    row_field: "Stores A - X"
+                    if row_field == "s_warehouse"
+                    else "Line 1 - X",
+                },
+                {"item_code": "RM-2", "qty": 1, row_field: "Quarantine - X"},
+            ]
+            out = self.run_checks({table: [allowed]}, {"items": items})
+            self.assertFalse(out["passed"], table)
+            self.assertIn("Quarantine - X", out["en"], table)
+
+    def test_the_lot_of_every_row_is_checked(self):
+        items = [
+            {"item_code": "RM-1", "qty": 1, "batch_no": "LOT-OK"},
+            {"item_code": "RM-2", "qty": 1, "batch_no": "LOT-HOLD"},
+        ]
+        out = self.run_checks(
+            {"required_lot_quality_status": "Passed"}, {"items": items}
+        )
+        self.assertEqual(out["check"], "lot_quality_status")
+        self.assertIn("LOT-HOLD", out["en"])
+
+    def test_the_threshold_sums_every_row_quantity_and_value(self):
+        for basis, threshold in (("Quantity", 10), ("Value", 500)):
+            out = self.run_checks(
+                {"approval_threshold_basis": basis, "approval_threshold": threshold},
+                {"items": self.TWO_ROWS_QTY},
+            )
+            self.assertEqual(out["check"], "approval_threshold", basis)
+            self.assertIn(" 12 " if basis == "Quantity" else " 600 ", out["en"], basis)
+
+    def test_approved_means_workflow_state_or_approval_status_approved(self):
+        mt = {"approval_threshold_basis": "Quantity", "approval_threshold": 10}
+        for se_kw in (
+            {"workflow_state": "Approved"},
+            {"custom_approval_status": "Approved"},
+        ):
+            out = self.run_checks(mt, dict(se_kw, items=self.TWO_ROWS_QTY))
+            self.assertTrue(out["passed"], se_kw)
+
+    def test_anything_else_is_not_approved(self):
+        mt = {"approval_threshold_basis": "Quantity", "approval_threshold": 10}
+        for se_kw in (
+            {"custom_approval_status": "Pending Level 2"},
+            {"custom_approval_status": "Pending Level 1"},
+            {"custom_approval_status": "Rejected"},
+            {"custom_approval_status": ""},
+            {"workflow_state": "Draft"},
+            {"workflow_state": "Pending Level 2"},
+            {"workflow_state": None, "custom_approval_status": None},
+            {},
+        ):
+            out = self.run_checks(mt, dict(se_kw, items=self.TWO_ROWS_QTY))
+            self.assertEqual(out.get("check"), "approval_threshold", se_kw)
+
+    def test_a_site_without_the_batch_quality_field_is_refused_with_two_sentences(self):
+        self.db.has_column.return_value = False
+        for items in ([{"item_code": "RM-1", "qty": 1, "batch_no": "LOT-OK"}], []):
+            self.assert_refused(
+                self.run_checks(
+                    {"required_lot_quality_status": "Passed"}, {"items": items}
+                ),
+                "lot_quality_status",
+                "Movement type 311 requires lot quality status Passed, and this site has no lot quality status "
+                "field on Batch.",
+                "El tipo de movimiento 311 requiere el estado de calidad de lote Aprobado y este sitio no tiene "
+                "el campo de estado de calidad en Lote.",
+            )
+        self.db.has_column.assert_called_with("Batch", "custom_quality_status")
+        self.assertNotIn("Batch", [c.args[0] for c in self.db.get_value.call_args_list])
+
+    def test_no_required_status_means_no_column_lookup(self):
+        self.db.has_column.return_value = False
+        self.assertTrue(self.run_checks()["passed"])
+
+    def test_the_spanish_names_of_the_status_values_the_app_writes(self):
+        self.assertEqual(
+            checks.STATUS_ES,
+            {"Pending": "Pendiente", "On Hold": "En espera", "Passed": "Aprobado"},
+        )
+
+
 class TestTheFieldsAndTheChildTable(unittest.TestCase):
+    def test_the_threshold_is_mandatory_once_a_basis_is_chosen(self):
+        meta = self.meta("movement_type_master")
+        (f,) = [x for x in meta["fields"] if x["fieldname"] == "approval_threshold"]
+        self.assertEqual(f.get("mandatory_depends_on"), "approval_threshold_basis")
+        self.assertGreater(meta["modified"], "2026-12-08 23:50:00")
+
     def meta(self, name):
         with open(os.path.join(DOCTYPES, name, name + ".json"), encoding="utf8") as f:
             return json.load(f)

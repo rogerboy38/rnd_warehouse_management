@@ -72,6 +72,21 @@ WAREHOUSE_SIDES = (
 
 THRESHOLD_BASIS = {"Quantity": ("quantity", "cantidad"), "Value": ("value", "valor")}
 
+# the Batch quality status values the app writes (batch_traceability) and their Spanish names
+STATUS_ES = {"Pending": "Pendiente", "On Hold": "En espera", "Passed": "Aprobado"}
+
+
+def is_approved(se):
+    """Approved = the shipped workflow's state (workflow_state) or the approval status field says Approved."""
+    return (
+        se.get("workflow_state") == "Approved"
+        or se.get("custom_approval_status") == "Approved"
+    )
+
+
+def _status_es(status):
+    return STATUS_ES.get(status, status)
+
 
 def passed():
     return {"passed": True}
@@ -118,6 +133,14 @@ def evaluate_fixed_checks(movement_type, stock_entry):
                 )
 
     required = mt.get("required_lot_quality_status")
+    if required and not frappe.db.has_column("Batch", "custom_quality_status"):
+        return refused(
+            "lot_quality_status",
+            f"Movement type {code} requires lot quality status {required}, "
+            "and this site has no lot quality status field on Batch.",
+            f"El tipo de movimiento {code} requiere el estado de calidad de lote {_status_es(required)} "
+            "y este sitio no tiene el campo de estado de calidad en Lote.",
+        )
     if required:
         for row in items:
             for batch in _batches(row):
@@ -127,8 +150,8 @@ def evaluate_fixed_checks(movement_type, stock_entry):
                         "lot_quality_status",
                         f"Lot {batch} has quality status {status or NONE_EN}, "
                         f"and movement type {code} requires {required}.",
-                        f"El lote {batch} tiene estado de calidad {status or NONE_ES} "
-                        f"y el tipo de movimiento {code} requiere {required}.",
+                        f"El lote {batch} tiene estado de calidad {_status_es(status) or NONE_ES} "
+                        f"y el tipo de movimiento {code} requiere {_status_es(required)}.",
                     )
 
     for flag, field, name_en, name_es in SIGNATURES:
@@ -146,7 +169,7 @@ def evaluate_fixed_checks(movement_type, stock_entry):
             total = sum(flt(r.get("transfer_qty") or r.get("qty")) for r in items)
         else:
             total = sum(flt(r.get("amount") or r.get("basic_amount")) for r in items)
-        if total > threshold and se.get("custom_approval_status") != "Approved":
+        if total > threshold and not is_approved(se):
             word_en, word_es = THRESHOLD_BASIS[basis]
             return refused(
                 "approval_threshold",
