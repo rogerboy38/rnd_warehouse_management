@@ -1,4 +1,5 @@
-"""TASKS-482b ruling 4: the app states version 2.4.0 everywhere, and the patch folder v2_4 matches it.
+"""TASKS-482b ruling 4, TASKS-482d ruling 3: the app states version 2.4.1 everywhere, and the patch folder v2_4
+matches it.
 
 Where the app states its version: `rnd_warehouse_management/__version__.py` (hooks.py imports it as app_version),
 `pyproject.toml`, and the newest entry of `CHANGELOG.md`. DB-free, files only.
@@ -12,7 +13,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PKG = os.path.join(ROOT, "rnd_warehouse_management")
-VERSION = "2.4.0"
+VERSION = "2.4.1"
 
 
 def read(*parts):
@@ -52,7 +53,9 @@ class TestVersion(unittest.TestCase):
 
     def test_the_newest_changelog_entry_is_this_version(self):
         entries = re.findall(r"^## \[([^\]]+)\]", read(ROOT, "CHANGELOG.md"), re.M)
-        self.assertEqual(entries[:2], [VERSION, "2.3.2"])
+        self.assertEqual(entries[:2], [VERSION, "2.4.0"])
+        self.assertNotIn("Unreleased", entries)
+        self.assertEqual(entries.count(VERSION), 1)
 
     def test_the_patch_folders_do_not_run_ahead_of_the_version(self):
         major_minor = tuple(int(x) for x in VERSION.split(".")[:2])
