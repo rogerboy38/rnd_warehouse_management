@@ -14,7 +14,7 @@ Requires `bench migrate` on each site.
 - **IoT roles (TASKS-482b ruling 1):** the app creates the roles `IoT Device` (no desk access: the API user of a device) and `IoT Reader` (desk access) when they are missing, at install and after every migrate; an existing role is never changed. IoT reads: System Manager, IoT Reader, IoT Device. IoT writes (`register_new_sensor`, `report_buffer_status`, `forward_plc_alarm`): System Manager, IoT Device. Desk User no longer opens the IoT reads: grant `IoT Reader` to the people who read them and `IoT Device` to each device's API user.
 - **Fixed checks and named rules on Movement Type Master (TASKS-482 H.3, H.4):** new child DocType `Movement Type Warehouse` and new fields; the evaluator is not wired into Stock Entry.
 - **Approval threshold (TASKS-482b ruling 3):** a threshold basis without a threshold (empty or 0) is refused on save, on the server, with one English and Spanish sentence.
-- **POST only (TASKS-482b ruling 5):** the 16 whitelisted functions that write or act accept only HTTP POST; any other method is refused (403) before the function runs. API clients that call them with GET must switch to POST. The app's own JavaScript already uses POST (`frappe.call`).
+- **POST only (TASKS-482b ruling 5):** the 16 whitelisted functions that write or act accept only HTTP POST; an HTTP request with any other method is refused (403) before the function runs. In-process Python calls, background jobs and server scripts are not method-checked by Frappe. API clients that call them with GET must switch to POST. The app's own JavaScript already uses POST (`frappe.call`).
 - **SQL (TASKS-482b ruling 5):** `utils.get_inventory_turnover` passes the item code as a query parameter instead of SQL text.
 
 ## [2.3.2] - 2026-11

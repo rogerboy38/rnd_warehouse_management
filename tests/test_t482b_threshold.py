@@ -84,7 +84,7 @@ class TestTheThresholdIsRequiredOnSave(unittest.TestCase):
         )  # the sentence reaches the user
 
     def test_a_basis_without_a_threshold_is_refused_in_english_and_spanish(self):
-        for threshold in (None, "", 0, 0.0):
+        for threshold in (None, "", 0, 0.0, "0", "0.0", " 0 "):
             with self.subTest(threshold=threshold):
                 self.assert_refused("Quantity", "Cantidad", threshold)
                 self.assert_refused("Value", "Valor", threshold)
@@ -112,6 +112,19 @@ class TestTheThresholdIsRequiredOnSave(unittest.TestCase):
             doc = self.save(approval_threshold_basis="", approval_threshold=threshold)
             self.assertEqual(doc.approval_threshold, threshold)
         self.save()  # neither field set
+
+    def test_a_threshold_given_as_text_is_read_as_a_number(self):
+        # second read: Frappe casts the Float only at the database write, after validate()
+        doc = self.save(approval_threshold_basis="Quantity", approval_threshold="5")
+        self.assertEqual(doc.approval_threshold, "5")
+
+    def test_a_negative_threshold_is_accepted_as_today(self):
+        # pinned current behaviour: refusing negatives is not in the ruling (left as a point for ruling)
+        for threshold in (-1, "-1"):
+            doc = self.save(
+                approval_threshold_basis="Value", approval_threshold=threshold
+            )
+            self.assertEqual(doc.approval_threshold, threshold)
 
 
 if __name__ == "__main__":

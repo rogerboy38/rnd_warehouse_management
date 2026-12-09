@@ -62,8 +62,9 @@ class MovementTypeMaster(Document):
     
     def validate_approval_threshold(self):
         """TASKS-482b ruling 3: a threshold basis needs a threshold. Empty, None and 0 count as no threshold (a
-        threshold of 0 is not meaningful); refused on every save, so REST and data import are covered too."""
-        if self.approval_threshold_basis and not self.approval_threshold:
+        threshold of 0 is not meaningful); refused on every save, so REST and data import are covered too. flt():
+        validate() runs before Frappe casts the Float, so text such as "0" or "0.0" must count as 0 too."""
+        if self.approval_threshold_basis and frappe.utils.flt(self.approval_threshold) == 0:
             frappe.throw(
                 "Movement type {0} has an approval threshold basis ({1}) but no approval threshold: enter the "
                 "threshold or clear the basis. / El tipo de movimiento {0} tiene una base de umbral de aprobación "
