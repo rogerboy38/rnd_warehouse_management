@@ -5,6 +5,18 @@ All notable changes to the RND Warehouse Management app will be documented in th
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-12
+
+Requires `bench migrate` on each site.
+
+- **No stored code is run (TASKS-482 H.1).** The `exec` of Movement Type Master `validation_rules` and the `eval` of Stock Entry Approval Rule `conditional_logic` are removed, with the syntax check, the expression filter and both "test" buttons. Both fields are hidden and read-only and are emptied on every save; the patch `patches/v2_4/empty_stored_code_fields` (last line of `patches.txt`, which has no sections, so it runs before the schema sync) empties stored values and prints its counts.
+- **A role check first in every whitelisted function (TASKS-482 H.2):** `access.require_roles(<class>)`; a refusal is HTTP 403 with one English and Spanish sentence.
+- **IoT roles (TASKS-482b ruling 1):** the app creates the roles `IoT Device` (no desk access: the API user of a device) and `IoT Reader` (desk access) when they are missing, at install and after every migrate; an existing role is never changed. IoT reads: System Manager, IoT Reader, IoT Device. IoT writes (`register_new_sensor`, `report_buffer_status`, `forward_plc_alarm`): System Manager, IoT Device. Desk User no longer opens the IoT reads: grant `IoT Reader` to the people who read them and `IoT Device` to each device's API user.
+- **Fixed checks and named rules on Movement Type Master (TASKS-482 H.3, H.4):** new child DocType `Movement Type Warehouse` and new fields; the evaluator is not wired into Stock Entry.
+- **Approval threshold (TASKS-482b ruling 3):** a threshold basis without a threshold (empty or 0) is refused on save, on the server, with one English and Spanish sentence.
+- **POST only (TASKS-482b ruling 5):** the 16 whitelisted functions that write or act accept only HTTP POST; any other method is refused (403) before the function runs. API clients that call them with GET must switch to POST. The app's own JavaScript already uses POST (`frappe.call`).
+- **SQL (TASKS-482b ruling 5):** `utils.get_inventory_turnover` passes the item code as a query parameter instead of SQL text.
+
 ## [2.3.2] - 2026-11
 
 - `hooks.py`: removed the include of `warehouse_temperature.js` — `app_include_js` (`/assets/rnd_warehouse_management/js/warehouse_temperature.js`) and the `Warehouse` entry of `doctype_js` (`public/js/warehouse_temperature.js`). The file is in no commit of this repository (added to the hooks by `d640059`, 2026-01-25, never committed), so every Desk page requested it and got a 404. No behaviour change: nothing was ever loaded from it. No fixture, patch, DocType, Python or JS change. Tests: `tests/test_hooks_includes.py`.
