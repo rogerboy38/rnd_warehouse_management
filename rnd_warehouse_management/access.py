@@ -14,6 +14,14 @@ SYSTEM_MANAGERS = ("System Manager",)
 MOVEMENT_TYPE_READERS = ("System Manager", "Stock Manager", "Stock User")
 # Stock Entry Approval Rule (this app): read = System Manager, Warehouse Manager, Stock User
 APPROVAL_RULE_READERS = ("System Manager", "Warehouse Manager", "Stock User")
+# stock_entry.get_movement_type_details_for_ui serves the Stock Entry Approval Rule form (movement_type change), whose
+# writers include Warehouse Manager: the union of the two reader classes above
+MOVEMENT_TYPE_OR_RULE_READERS = (
+    "System Manager",
+    "Stock Manager",
+    "Stock User",
+    "Warehouse Manager",
+)
 # Stock Entry Audit Log (this app): read = System Manager, Warehouse Manager, Stock User, Auditor; create = System Manager
 AUDIT_LOG_READERS = ("System Manager", "Warehouse Manager", "Stock User", "Auditor")
 AUDIT_LOG_WRITERS = ("System Manager",)
@@ -57,6 +65,7 @@ CLASSES = (
     "SYSTEM_MANAGERS",
     "MOVEMENT_TYPE_READERS",
     "APPROVAL_RULE_READERS",
+    "MOVEMENT_TYPE_OR_RULE_READERS",
     "AUDIT_LOG_READERS",
     "AUDIT_LOG_WRITERS",
     "APPROVAL_DASHBOARD_ROLES",
