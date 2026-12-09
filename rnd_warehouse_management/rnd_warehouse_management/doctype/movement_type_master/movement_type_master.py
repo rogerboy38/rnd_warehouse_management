@@ -13,6 +13,8 @@ class MovementTypeMaster(Document):
     
     def validate(self):
         """Validate the Movement Type Master before saving"""
+        # TASKS-482 H.1: retired field; a save (form, REST, data import) never stores text in it
+        self.validation_rules = None
         self.validate_movement_code()
         self.validate_category_settings()
         self.set_audit_fields()
