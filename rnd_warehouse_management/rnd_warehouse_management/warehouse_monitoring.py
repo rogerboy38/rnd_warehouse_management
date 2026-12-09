@@ -195,7 +195,7 @@ def check_temperature_alerts():
     return alerts
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def configure_zone(warehouse, zone_type):
     """Quick configure a warehouse as a zone with defaults"""
     require_roles(WAREHOUSE_WRITERS)

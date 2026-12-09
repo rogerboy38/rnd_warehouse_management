@@ -124,7 +124,7 @@ def migrate_all_warehouse_temperatures():
         "errors": errors
     }
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def run_migration():
     """API endpoint to run migration"""
     require_roles(SYSTEM_MANAGERS)

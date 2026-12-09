@@ -95,7 +95,7 @@ def get_sensor_registry():
     return DEFAULT_SENSOR_REGISTRY
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def register_new_sensor(sensor_type, rpi_id=None, zone=None, config=None):
     """Register a newly discovered sensor from RPi.
     Adds the sensor type to IoT Sensor Reading options if not present."""

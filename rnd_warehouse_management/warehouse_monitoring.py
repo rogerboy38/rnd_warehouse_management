@@ -153,7 +153,7 @@ def validate_warehouse_monitoring(doc, method=None):
     WarehouseMonitoring.validate_temperature_ranges(doc)
     WarehouseMonitoring.validate_humidity_ranges(doc)
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def parse_and_update_temperature(warehouse_name, temperature_str):
     """Parse temperature string and update warehouse fields"""
     require_roles(WAREHOUSE_WRITERS)

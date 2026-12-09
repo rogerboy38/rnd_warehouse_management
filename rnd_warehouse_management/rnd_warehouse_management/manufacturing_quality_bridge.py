@@ -253,7 +253,7 @@ def calculate_batch_quality_score(batch_id, sensor_readings=None):
 # PROCESS DEVIATION TRACKING
 # ============================================================================
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def log_process_deviation(work_order, parameter, value, level, message=None):
     """Log a process deviation for tracking and reporting."""
     require_roles(WORK_ORDER_WRITERS)

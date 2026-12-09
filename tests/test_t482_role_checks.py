@@ -137,6 +137,28 @@ DECLARED = {
         "check_environmental_status": "WAREHOUSE_READERS",
     },
 }
+# TASKS-482b ruling 5: the whitelisted functions that write or act accept POST only; every other one is unchanged
+# (frappe.whitelist() without methods: GET, POST, PUT, DELETE)
+POST_ONLY = {
+    R + "batch_traceability": ("hold_batch", "release_batch"),
+    R + "doctype.stock_entry_audit_log.stock_entry_audit_log": ("create_audit_log",),
+    R + "iot_pipeline": ("report_buffer_status",),
+    R + "plc_integration": ("forward_plc_alarm",),
+    R + "sensor_discovery": ("register_new_sensor",),
+    R + "manufacturing_quality_bridge": ("log_process_deviation",),
+    R + "page.approval_dashboard.approval_dashboard": ("bulk_approve",),
+    R + "warehouse": (
+        "create_warehouse_hierarchy",
+        "assign_warehouse_zone",
+        "update_warehouse_temperature",
+    ),
+    R + "warehouse_monitoring": ("configure_zone",),
+    R + "work_order": ("update_work_order_zone_status",),
+    R + "utils": ("batch_update_material_assessments",),
+    "rnd_warehouse_management.scripts.migrate_temperature": ("run_migration",),
+    "rnd_warehouse_management.warehouse_monitoring": ("parse_and_update_temperature",),
+}
+ALL_METHODS = ["GET", "POST", "PUT", "DELETE"]
 # the three entry points of the stored-code finding
 ENTRY_POINTS = (
     (
@@ -358,6 +380,45 @@ class TestEveryWhitelistedFunctionIsDeclared(unittest.TestCase):
             self.assertFalse({"Guest", "All"} & set(roles), cls)
         for cls in access.CLASSES:
             self.assertIsInstance(getattr(access, cls), tuple, cls)
+
+
+class TestTheHttpMethods(unittest.TestCase):
+    """Ruling 5: the decorator of every whitelisted function, pinned: POST only for POST_ONLY, no methods otherwise."""
+
+    def test_post_only_has_16_declared_functions(self):
+        pairs = [(m, f) for m, fs in POST_ONLY.items() for f in fs]
+        self.assertEqual(len(pairs), 16)
+        self.assertEqual([p for p in pairs if p[1] not in DECLARED.get(p[0], {})], [])
+
+    def test_every_function_of_a_writers_class_is_post_only(self):
+        for m, fs in DECLARED.items():
+            for name, cls in fs.items():
+                if cls.endswith("_WRITERS"):
+                    self.assertIn(name, POST_ONLY.get(m, ()), (m, name, cls))
+
+    def test_the_decorator_of_every_whitelisted_function(self):
+        post = ast.unparse(ast.parse('frappe.whitelist(methods=["POST"])'))
+        bad = []
+        for m, fs in found().items():
+            for name, fn in fs.items():
+                want = post if name in POST_ONLY.get(m, ()) else "frappe.whitelist()"
+                have = [ast.unparse(d) for d in fn.decorator_list if is_whitelist(d)]
+                if have != [want]:
+                    bad.append((m, name, have, want))
+        self.assertEqual(bad, [])
+
+    def test_the_methods_frappe_registered_for_every_whitelisted_function(self):
+        for m, fs in DECLARED.items():
+            mod = importlib.import_module(m)
+            for name in fs:
+                want = ["POST"] if name in POST_ONLY.get(m, ()) else ALL_METHODS
+                self.assertEqual(
+                    frappe.allowed_http_methods_for_whitelisted_func[
+                        getattr(mod, name)
+                    ],
+                    want,
+                    (m, name),
+                )
 
 
 class TestRequireRoles(unittest.TestCase):

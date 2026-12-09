@@ -108,7 +108,7 @@ def update_temperature_settings(doc):
 			else:
 				doc.custom_target_temperature = 25  # Standard warehouse temperature
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def create_warehouse_hierarchy(company, locations=None):
 	"""API endpoint to create complete warehouse hierarchy"""
 	require_roles(WAREHOUSE_WRITERS)
@@ -568,7 +568,7 @@ def get_zone_temperature_status(warehouse=None):
     return results
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def assign_warehouse_zone(warehouse, zone_type):
     """Assign a zone type to a warehouse and set default temperature ranges."""
     require_roles(WAREHOUSE_WRITERS)
@@ -602,7 +602,7 @@ def assign_warehouse_zone(warehouse, zone_type):
     }
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def update_warehouse_temperature(warehouse, temperature, source="manual"):
     """Update current temperature for a warehouse (manual or IoT)."""
     require_roles(WAREHOUSE_WRITERS)

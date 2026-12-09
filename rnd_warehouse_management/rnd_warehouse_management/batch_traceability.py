@@ -176,7 +176,7 @@ def generate_coa(batch_id):
 # BATCH HOLD/RELEASE WORKFLOW
 # =============================================================================
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def hold_batch(batch_id, reason="", create_nc=True):
     """Place a batch on hold - move to quarantine zone, create NC."""
     require_roles(QUALITY_WRITERS)
@@ -221,7 +221,7 @@ def hold_batch(batch_id, reason="", create_nc=True):
     return result
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def release_batch(batch_id):
     """Release a batch from hold - verify all QI passing, no open NCs."""
     require_roles(QUALITY_WRITERS)
