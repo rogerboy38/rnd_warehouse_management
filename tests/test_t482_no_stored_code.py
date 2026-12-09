@@ -382,16 +382,25 @@ class TestThePatch(unittest.TestCase):
         get_all.assert_not_called()
         self.assertIn("has no column on this site; emptied 0", out)
 
-    def test_patches_txt_lists_it_once_and_adds_no_section(self):
-        with open(os.path.join(PKG, "patches.txt"), encoding="utf8") as f:
+    def test_patches_txt_lists_it_once_in_pre_model_sync(self):
+        # TASKS-482d ruling 2: on this line patches.txt has sections; the patch runs before the schema sync, so it
+        # is listed once, in [pre_model_sync], and in no other section. Parsed as Frappe parses it
+        # (frappe.modules.patch_handler.parse_as_configfile); a repeated section header fails here as it fails migrate.
+        import configparser
+
+        name = "rnd_warehouse_management.patches.v2_4.empty_stored_code_fields"
+        path = os.path.join(PKG, "patches.txt")
+        with open(path, encoding="utf8") as f:
             lines = [x.strip() for x in f.read().splitlines()]
+        self.assertEqual(lines.count(name), 1)
+        parser = configparser.ConfigParser(allow_no_value=True, delimiters="\n")
+        parser.optionxform = str
+        parser.read(path)
         self.assertEqual(
-            lines.count(
-                "rnd_warehouse_management.patches.v2_4.empty_stored_code_fields"
-            ),
-            1,
+            sorted(parser.sections()), ["post_model_sync", "pre_model_sync"]
         )
-        self.assertEqual([x for x in lines if x.startswith("[")], [])
+        self.assertIn(name, list(parser["pre_model_sync"]))
+        self.assertNotIn(name, list(parser["post_model_sync"]))
         self.assertTrue(
             os.path.isfile(
                 os.path.join(PKG, "patches", "v2_4", "empty_stored_code_fields.py")

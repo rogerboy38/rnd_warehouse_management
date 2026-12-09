@@ -69,8 +69,10 @@ class TestShipping(unittest.TestCase):
 		self.assertEqual(sorted(parser.sections()), ["post_model_sync", "pre_model_sync"])
 		self.assertEqual(list(parser["post_model_sync"]), ["rnd_warehouse_management.patches.v2_4.hold_flag_permlevel"])
 		pre = list(parser["pre_model_sync"])
-		self.assertEqual(len(pre), 5)
-		self.assertTrue(all(p.startswith("rnd_warehouse_management.patches.v1_0.") for p in pre))
+		# TASKS-482d ruling 2: the 482 patch that empties the retired code fields is the sixth line before the sync
+		self.assertEqual(len(pre), 6)
+		self.assertTrue(all(p.startswith("rnd_warehouse_management.patches.v1_0.") for p in pre[:5]))
+		self.assertEqual(pre[5], "rnd_warehouse_management.patches.v2_4.empty_stored_code_fields")
 
 	def test_there_is_a_way_back(self):
 		self.assertTrue(callable(P.rollback) and callable(P.execute))

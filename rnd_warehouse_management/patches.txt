@@ -8,7 +8,7 @@ rnd_warehouse_management.patches.v1_0.create_default_workflows
 rnd_warehouse_management.patches.v1_0.update_existing_stock_entries
 rnd_warehouse_management.patches.v1_0.setup_custom_roles
 rnd_warehouse_management.patches.v1_0.install_print_formats
-# 2.4 (TASKS-482): empty the retired code fields (runs before the schema sync: this file has no sections)
+# 2.4.1 (TASKS-482, TASKS-482d ruling 2): empty the retired code fields, before the schema sync
 rnd_warehouse_management.patches.v2_4.empty_stored_code_fields
 
 [post_model_sync]
