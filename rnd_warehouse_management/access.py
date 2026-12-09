@@ -57,9 +57,12 @@ TRACEABILITY_READERS = (
 )
 # the batch quality status is a quality decision: Quality Inspection write = Quality Manager
 QUALITY_WRITERS = ("System Manager", "Quality Manager")
-# IoT Sensor Reading (site DocType): read = All (here: desk users only), write/create = System Manager
-IOT_READERS = ("System Manager", "Desk User")
-IOT_WRITERS = ("System Manager",)
+# TASKS-482b ruling 1: two roles shipped by this app (created at install and at every migrate, install.py):
+# "IoT Device" for the devices' API users, "IoT Reader" for people who read the IoT data. Desk User is in neither class.
+IOT_DEVICE = "IoT Device"
+IOT_READER = "IoT Reader"
+IOT_READERS = ("System Manager", IOT_READER, IOT_DEVICE)
+IOT_WRITERS = ("System Manager", IOT_DEVICE)
 
 CLASSES = (
     "SYSTEM_MANAGERS",

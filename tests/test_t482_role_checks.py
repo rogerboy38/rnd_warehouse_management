@@ -229,6 +229,8 @@ OUTSIDER_POOL = (
     "Item Manager",
     "Quality Manager",
     "Manufacturing User",
+    "IoT Reader",
+    "IoT Device",
 )
 
 # every class pinned to its exact tuple (a role added or dropped anywhere fails here)
@@ -275,8 +277,8 @@ CLASS_ROLES = {
         "Stock User",
     ),
     "QUALITY_WRITERS": ("System Manager", "Quality Manager"),
-    "IOT_READERS": ("System Manager", "Desk User"),
-    "IOT_WRITERS": ("System Manager",),
+    "IOT_READERS": ("System Manager", "IoT Reader", "IoT Device"),
+    "IOT_WRITERS": ("System Manager", "IoT Device"),
 }
 
 # this app's own DocTypes: (folder, permission kinds, class) -- the class must equal the JSON's roles with that right
