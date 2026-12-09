@@ -85,9 +85,17 @@ def require_roles(roles):
     """Return if the session user holds one of `roles`; otherwise raise frappe.PermissionError (HTTP 403)."""
     if set(roles) & set(frappe.get_roles()):
         return
-    raise frappe.PermissionError(
+    sentence = (
         "You do not have a role that may use this function (one of: {0}). / "
         "No tiene un rol que pueda usar esta función (uno de: {0}).".format(
             ", ".join(roles)
         )
     )
+    # queue the sentence in _server_messages: without it the caller sees a bare 403 unless tracebacks are on.
+    # msgprint only appends to the request's message log (no database read); failing to show it never stops
+    # the refusal.
+    try:
+        frappe.msgprint(sentence, title="Not permitted / No permitido", indicator="red")
+    except Exception:  # noqa: BLE001
+        pass
+    raise frappe.PermissionError(sentence)
