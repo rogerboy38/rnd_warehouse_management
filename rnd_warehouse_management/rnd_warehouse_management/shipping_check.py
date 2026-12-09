@@ -96,7 +96,8 @@ TDS_APP = "amb_w_tds"
 # decision 395: the certificates app's own rule for a certificate in force (amb_w_tds/certificate_rules.py,
 # `standing_certificates(lot, doctype, name)`: "EVERY other certificate of the same lot record that still stands";
 # with doctype and name None, every one). Looked up when called, never imported at module load: this app installs
-# without amb_w_tds, and check 2 then refuses.
+# without amb_w_tds, and check 2 then refuses. TASKS-482d ruling 4: the call in _standing_rule names it as a literal;
+# the tests check the two agree.
 STANDING_RULE = "amb_w_tds.certificate_rules.standing_certificates"
 
 
@@ -105,7 +106,7 @@ def _standing_rule():
 	if TDS_APP not in frappe.get_installed_apps():
 		return None
 	try:
-		return frappe.get_attr(STANDING_RULE)
+		return frappe.get_attr("amb_w_tds.certificate_rules.standing_certificates")
 	except (ImportError, AttributeError):
 		return None
 

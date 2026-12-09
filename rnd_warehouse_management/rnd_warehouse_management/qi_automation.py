@@ -146,7 +146,8 @@ def create_non_conformity_on_qi_failure(doc, method=None):
 # default; read with `_switch_on` like the other switches of this module.
 DRAFT_HOLD_SWITCH = "rnd_qi_draft_hold"
 HOLD_DOCTYPE = "Quality Hold"  # amb_w_spc (TASKS-414 Part B.1); read by name, the app is not imported
-# TASKS-419 (decision 416): amb_w_spc's server-only function that makes the inspection's draft (not whitelisted)
+# TASKS-419 (decision 416): amb_w_spc's server-only function that makes the inspection's draft (not whitelisted).
+# TASKS-482d ruling 4: the call in draft_hold_on_qi_rejection names it as a literal; the tests check the two agree.
 DRAFT_FOR_INSPECTION = "amb_w_spc.sfc_manufacturing.doctype.quality_hold.quality_hold.draft_for_inspection"
 
 
@@ -177,7 +178,7 @@ def draft_hold_on_qi_rejection(doc, method=None):
         # It marks the document with a key a client cannot send, and only a hold made through it keeps origin
         # "Quality Inspection" and the link to the inspection; a hold made any other way is "By hand" with no link.
         # It inserts a draft (a system proposal, whoever submits the inspection); submitting it is Quality's act.
-        make_draft = frappe.get_attr(DRAFT_FOR_INSPECTION)
+        make_draft = frappe.get_attr("amb_w_spc.sfc_manufacturing.doctype.quality_hold.quality_hold.draft_for_inspection")
         name = make_draft(
             lot, doc.get("name"), f"Quality Inspection {doc.get('name')} rejected (lot {doc.get('batch_no')})"
         )
