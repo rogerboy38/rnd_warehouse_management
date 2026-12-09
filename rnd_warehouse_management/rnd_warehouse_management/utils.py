@@ -169,12 +169,14 @@ def get_inventory_turnover(warehouse, item_code=None, period_days=365):
         to_date = getdate()
         from_date = add_days(to_date, -period_days)
         
-        # Build item filter condition
+        # Build item filter condition (TASKS-482b ruling 5: the item code is a query parameter, never SQL text)
         item_condition = ""
+        values = (warehouse, from_date, to_date)
         if item_code:
             if not frappe.db.exists("Item", item_code):
                 return {"status": "error", "message": f"Item {item_code} does not exist"}
-            item_condition = f"AND sle.item_code = '{item_code}'"
+            item_condition = "AND sle.item_code = %s"
+            values += (item_code,)
         
         # Calculate COGS and average inventory from Stock Ledger Entries
         turnover_data = frappe.db.sql(f"""
@@ -203,7 +205,7 @@ def get_inventory_turnover(warehouse, item_code=None, period_days=365):
             GROUP BY sle.item_code, i.item_name
             HAVING cogs > 0 AND avg_inventory_value > 0
             ORDER BY cogs DESC
-        """, (warehouse, from_date, to_date), as_dict=True)
+        """, values, as_dict=True)
         
         if not turnover_data:
             return {
@@ -833,7 +835,7 @@ def get_warehouse_summary_dashboard(warehouse):
         frappe.log_error(f"Warehouse dashboard summary failed: {str(e)}")
         return {"status": "error", "message": str(e)}
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def batch_update_material_assessments(warehouse=None):
     """Batch update material assessments for multiple items"""
     require_roles(STOCK_READERS)

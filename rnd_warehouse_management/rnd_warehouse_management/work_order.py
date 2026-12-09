@@ -156,7 +156,7 @@ def refresh_zone_fields(work_order, force_stamp=False):
 	return list(changed)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def update_work_order_zone_status(work_order_name):
 	"""API endpoint to manually update Work Order zone status (no save; see refresh_zone_fields)"""
 	require_roles(WORK_ORDER_WRITERS)

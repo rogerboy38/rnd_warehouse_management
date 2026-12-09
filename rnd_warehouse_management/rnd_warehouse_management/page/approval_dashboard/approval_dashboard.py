@@ -197,7 +197,7 @@ def get_approval_statistics(user):
 	}
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def bulk_approve(stock_entry_names, comments=None):
 	"""Bulk approve multiple stock entries"""
 	require_roles(APPROVAL_DASHBOARD_ROLES)

@@ -173,7 +173,7 @@ def check_plc_alarm(sensor_type, value):
     }
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def forward_plc_alarm(sensor_type, value, alarm_level, message=None):
     """Forward a PLC alarm to ERPNext as a log entry.
     In production this would create an ERPNext alert and notify via Raven."""

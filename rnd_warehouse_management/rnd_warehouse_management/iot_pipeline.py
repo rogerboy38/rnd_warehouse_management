@@ -267,7 +267,7 @@ def get_aggregated_readings(sensor_type, interval_minutes=60, hours=24):
 # BUFFER SYNC STATUS (for RPi offline resilience monitoring)
 # ============================================================================
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def report_buffer_status(rpi_id, buffered_count=0, last_sync=None):
     """RPi reports its buffer status to ERPNext for monitoring."""
     require_roles(IOT_WRITERS)

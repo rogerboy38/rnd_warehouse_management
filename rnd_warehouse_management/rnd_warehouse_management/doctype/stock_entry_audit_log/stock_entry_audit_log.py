@@ -49,7 +49,7 @@ class StockEntryAuditLog(Document):
 				frappe.throw(_("Additional Data must be valid JSON"))
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def create_audit_log(stock_entry, event_type, **kwargs):
 	"""Create an audit log entry"""
 	require_roles(AUDIT_LOG_WRITERS)
