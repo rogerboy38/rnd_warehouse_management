@@ -5,6 +5,8 @@ import frappe
 from rnd_warehouse_management.access import MOVEMENT_TYPE_READERS, require_roles
 from frappe.model.document import Document
 
+THRESHOLD_BASIS_ES = {"Quantity": "Cantidad", "Value": "Valor"}
+
 class MovementTypeMaster(Document):
     """
     Movement Type Master DocType
@@ -17,6 +19,7 @@ class MovementTypeMaster(Document):
         self.validation_rules = None
         self.validate_movement_code()
         self.validate_category_settings()
+        self.validate_approval_threshold()
         self.set_audit_fields()
     
     def validate_movement_code(self):
@@ -57,6 +60,22 @@ class MovementTypeMaster(Document):
                 title="Warning"
             )
     
+    def validate_approval_threshold(self):
+        """TASKS-482b ruling 3: a threshold basis needs a threshold. Empty, None and 0 count as no threshold (a
+        threshold of 0 is not meaningful); refused on every save, so REST and data import are covered too."""
+        if self.approval_threshold_basis and not self.approval_threshold:
+            frappe.throw(
+                "Movement type {0} has an approval threshold basis ({1}) but no approval threshold: enter the "
+                "threshold or clear the basis. / El tipo de movimiento {0} tiene una base de umbral de aprobación "
+                "({2}) pero no tiene umbral de aprobación: indique el umbral o borre la base.".format(
+                    self.movement_code,
+                    self.approval_threshold_basis,
+                    THRESHOLD_BASIS_ES.get(self.approval_threshold_basis, self.approval_threshold_basis),
+                ),
+                frappe.ValidationError,
+                title="Approval threshold / Umbral de aprobación",
+            )
+
     def set_audit_fields(self):
         """Set audit trail fields"""
         if self.is_new():
