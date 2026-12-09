@@ -111,7 +111,11 @@ def get_permission_query_conditions(user):
 		"Production Manager": "1=1",  # Access to all
 		"Warehouse Manager": "1=1",   # Access to all
 		"Planeacion": "1=1",          # 2.2.0: the planner sees every Work Order (granted on top of Manufacturing User)
-		"Manufacturing User": "(`tabWork Order`.owner = '{user}' OR `tabWork Order`.docstatus = 1)".format(user=user),
+		# 2.4.0 (TASKS-482c ruling 2): the user name is escaped and quoted by frappe.db.escape, as Frappe's own
+		# permission queries do; a name with a quote cannot end the string.
+		"Manufacturing User": "(`tabWork Order`.owner = {user} OR `tabWork Order`.docstatus = 1)".format(
+			user=frappe.db.escape(user)
+		),
 		"Stock User": "(`tabWork Order`.docstatus = 1)"  # Only submitted Work Orders
 	}
 	
