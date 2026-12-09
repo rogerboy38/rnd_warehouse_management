@@ -11,6 +11,7 @@ DB-free. Run with `python -m pytest tests/test_t482_role_checks.py` from the rep
 import ast
 import importlib
 import inspect
+import json
 import os
 import sys
 import unittest
@@ -93,7 +94,9 @@ DECLARED = {
         "get_sensor_health": "IOT_READERS",
         "get_sensor_config_for_rpi": "IOT_READERS",
     },
-    R + "stock_entry": {"get_movement_type_details_for_ui": "MOVEMENT_TYPE_READERS"},
+    R + "stock_entry": {
+        "get_movement_type_details_for_ui": "MOVEMENT_TYPE_OR_RULE_READERS"
+    },
     R + "utils": {
         "get_material_assessment_status": "STOCK_READERS",
         "get_inventory_turnover": "STOCK_READERS",
@@ -210,6 +213,108 @@ def is_check(stmt, cls):
     )
 
 
+OUTSIDER_POOL = (
+    "Guest",
+    "All",
+    "Desk User",
+    "Accounts User",
+    "Sales User",
+    "Purchase User",
+    "Auditor",
+    "Blogger",
+    "Stock User",
+    "Stock Manager",
+    "Warehouse Manager",
+    "Warehouse Supervisor",
+    "Item Manager",
+    "Quality Manager",
+    "Manufacturing User",
+)
+
+# every class pinned to its exact tuple (a role added or dropped anywhere fails here)
+CLASS_ROLES = {
+    "SYSTEM_MANAGERS": ("System Manager",),
+    "MOVEMENT_TYPE_READERS": ("System Manager", "Stock Manager", "Stock User"),
+    "APPROVAL_RULE_READERS": ("System Manager", "Warehouse Manager", "Stock User"),
+    "MOVEMENT_TYPE_OR_RULE_READERS": (
+        "System Manager",
+        "Stock Manager",
+        "Stock User",
+        "Warehouse Manager",
+    ),
+    "AUDIT_LOG_READERS": (
+        "System Manager",
+        "Warehouse Manager",
+        "Stock User",
+        "Auditor",
+    ),
+    "AUDIT_LOG_WRITERS": ("System Manager",),
+    "APPROVAL_DASHBOARD_ROLES": (
+        "System Manager",
+        "Stock User",
+        "Warehouse Manager",
+        "Warehouse Supervisor",
+    ),
+    "WORK_ORDER_READERS": ("System Manager", "Manufacturing User", "Stock User"),
+    "WORK_ORDER_WRITERS": ("System Manager", "Manufacturing User"),
+    "WAREHOUSE_READERS": (
+        "System Manager",
+        "Item Manager",
+        "Stock User",
+        "Sales User",
+        "Purchase User",
+        "Accounts User",
+        "Manufacturing User",
+    ),
+    "WAREHOUSE_WRITERS": ("System Manager", "Item Manager"),
+    "STOCK_READERS": ("System Manager", "Stock Manager", "Stock User"),
+    "TRACEABILITY_READERS": (
+        "System Manager",
+        "Item Manager",
+        "Quality Manager",
+        "Stock User",
+    ),
+    "QUALITY_WRITERS": ("System Manager", "Quality Manager"),
+    "IOT_READERS": ("System Manager", "Desk User"),
+    "IOT_WRITERS": ("System Manager",),
+}
+
+# this app's own DocTypes: (folder, permission kinds, class) -- the class must equal the JSON's roles with that right
+DOCTYPE_CLASSES = (
+    ("movement_type_master", ("read",), "MOVEMENT_TYPE_READERS"),
+    ("stock_entry_approval_rule", ("read",), "APPROVAL_RULE_READERS"),
+    ("stock_entry_audit_log", ("read",), "AUDIT_LOG_READERS"),
+    ("stock_entry_audit_log", ("write", "create"), "AUDIT_LOG_WRITERS"),
+)
+
+
+class TestTheClasses(unittest.TestCase):
+    def test_every_class_is_pinned_to_its_exact_tuple(self):
+        self.assertEqual(set(access.CLASSES), set(CLASS_ROLES))
+        for cls, roles in CLASS_ROLES.items():
+            self.assertEqual(getattr(access, cls), roles, cls)
+
+    def test_the_classes_of_the_apps_doctypes_match_their_json_permissions(self):
+        for folder, rights, cls in DOCTYPE_CLASSES:
+            path = os.path.join(
+                PKG, "rnd_warehouse_management", "doctype", folder, folder + ".json"
+            )
+            with open(path, encoding="utf8") as f:
+                perms = json.load(f)["permissions"]
+            roles = {
+                p["role"]
+                for p in perms
+                if any(p.get(r) for r in rights) and not p.get("permlevel")
+            }
+            self.assertEqual(set(getattr(access, cls)), roles, (folder, rights, cls))
+
+    def test_the_union_class_is_the_union(self):
+        self.assertEqual(
+            set(access.MOVEMENT_TYPE_OR_RULE_READERS),
+            set(access.MOVEMENT_TYPE_READERS) | set(access.APPROVAL_RULE_READERS),
+        )
+
+
 class TestEveryWhitelistedFunctionIsDeclared(unittest.TestCase):
     def test_the_walk_finds_the_73_functions(self):
         self.assertEqual(sum(len(v) for v in found().values()), 73)
@@ -287,17 +392,42 @@ class TestEveryFunctionRefusesBeforeAnyRead(unittest.TestCase):
 
     def outsider_roles(self, cls):
         roles = set(getattr(access, cls))
-        pool = [
-            "Guest",
-            "All",
-            "Desk User",
-            "Accounts User",
-            "Sales User",
-            "Purchase User",
-            "Auditor",
-            "Blogger",
-        ]
-        return [r for r in pool if r not in roles]
+        return [r for r in OUTSIDER_POOL if r not in roles]
+
+    def test_each_outsider_role_alone_is_refused_by_every_class_without_it(self):
+        db, get_doc, get_all = mock.Mock(), mock.Mock(), mock.Mock()
+        admitted = []
+        for module, fs in DECLARED.items():
+            mod = importlib.import_module(module)
+            for name, cls in fs.items():
+                fn = getattr(mod, name)
+                args = [
+                    None
+                    for p in inspect.signature(fn).parameters.values()
+                    if p.default is p.empty
+                    and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+                ]
+                for role in self.outsider_roles(cls):
+                    with (
+                        mock.patch.object(
+                            frappe, "get_roles", return_value=["All", role]
+                        ),
+                        mock.patch.object(frappe, "db", db, create=True),
+                        mock.patch.object(frappe, "get_doc", get_doc),
+                        mock.patch.object(frappe, "get_all", get_all),
+                        mock.patch.object(frappe, "get_list", get_all),
+                    ):
+                        try:
+                            fn(*args)
+                        except frappe.PermissionError:
+                            continue
+                        except Exception:  # noqa: BLE001
+                            pass
+                        admitted.append((module, name, role))
+        self.assertEqual(admitted, [])
+        self.assertEqual(
+            (db.mock_calls, get_doc.mock_calls, get_all.mock_calls), ([], [], [])
+        )
 
     def test_each_one_raises_permission_error_and_touches_no_data(self):
         db, get_doc, get_all = mock.Mock(), mock.Mock(), mock.Mock()

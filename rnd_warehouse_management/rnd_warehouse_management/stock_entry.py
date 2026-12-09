@@ -2,7 +2,7 @@
 Stock Entry customizations for RND Warehouse Management
 """
 import frappe
-from rnd_warehouse_management.access import MOVEMENT_TYPE_READERS, require_roles
+from rnd_warehouse_management.access import MOVEMENT_TYPE_OR_RULE_READERS, require_roles
 from frappe.model.document import Document
 
 class CustomStockEntry(Document):
@@ -289,7 +289,7 @@ def get_movement_type_details_for_ui(movement_type):
     Returns:
         dict: Movement type details including stock_entry_type, description, etc.
     """
-    require_roles(MOVEMENT_TYPE_READERS)
+    require_roles(MOVEMENT_TYPE_OR_RULE_READERS)
     if not movement_type:
         return {}
     
