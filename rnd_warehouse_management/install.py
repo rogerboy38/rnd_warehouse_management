@@ -3,6 +3,7 @@ Installation script for RND Warehouse Management
 """
 
 import frappe
+from rnd_warehouse_management.access import IOT_DEVICE, IOT_READER
 
 def after_install():
     """Post-installation setup"""
@@ -18,6 +19,9 @@ def after_install():
         role.insert(ignore_permissions=True)
         print("✅ Created role: Kitting Supervisor")
     
+    # TASKS-482b ruling 1: the IoT roles (also created at every migrate: hooks.after_migrate)
+    ensure_app_roles()
+
     # Create default movement types
     create_default_movement_types()
     
@@ -28,6 +32,28 @@ def after_install():
     apply_patches()
     
     print("✅ RND Warehouse Management installation completed successfully!")
+
+# TASKS-482b ruling 1: (role, desk_access). IoT Reader is a person at the desk. IoT Device is the API user of a
+# device: with no desk access a user holding only this role is a Website User, which logs in by API key and calls
+# whitelisted functions like any user (Frappe checks neither user type nor Desk User there) but never opens the desk.
+APP_ROLES = (
+    (IOT_DEVICE, 0),
+    (IOT_READER, 1),
+)
+
+
+def ensure_app_roles():
+    """Create each role of APP_ROLES that the site lacks. Runs at install and after every migrate; idempotent: an
+    existing role is left as the site has it (never updated, never re-enabled)."""
+    for role_name, desk_access in APP_ROLES:
+        if frappe.db.exists("Role", role_name):
+            continue
+        frappe.get_doc({
+            "doctype": "Role",
+            "role_name": role_name,
+            "desk_access": desk_access,
+        }).insert(ignore_permissions=True)
+        print(f"Created role: {role_name}")
 
 def create_default_movement_types():
     """Seed one Movement Type per SAP code of the one list (TASKS-272: was 101/261/311, keyed by purpose,
