@@ -1,0 +1,231 @@
+"""TASKS-500 item A3: the plant defaults of a Work Order made by a Production Plan.
+
+WHY a hook at before_insert (ERPNext 16.17.0 `production_plan.py` `ProductionPlan.create_work_order`; Frappe 16.17.5
+`model/document.py` `Document.insert` / `run_before_save_methods`): the plan builds each Work Order with `wo.update`,
+fills its required items, sets `wo.flags.ignore_mandatory` and `wo.flags.ignore_validate` and calls `wo.insert()`.
+Under that flag Frappe still runs `before_insert`, `before_validate`, `after_insert`, `on_update` and `on_change`, and
+skips `validate` and `before_save`: so ERPNext's `WorkOrder.validate` and this app's Work Order `before_save` never
+run on a plan-made order. This module sets its fields at `before_insert` (after the link fetch, before the row is
+written) and writes its history comment at `after_insert` (the order has its row then; an order the plan's
+`OverProductionError` stops leaves no comment).
+
+A plan-made order = a new Work Order with `production_plan` set, inserted with `flags.ignore_validate`. A person's
+manual Work Order and every later save are not touched by the hook.
+
+The switch: the table of the Single "AMB Plan Work Order Defaults". With no row, nothing changes and nothing is
+written (no comment either). The rules, each applied only to a field that still holds the plan's default:
+
+  * project: an order with no project gets its plan's project, or else its Sales Order's (ERPNext's own rule for a
+    finished-goods order, `get_production_items`; the plan gives a sub-assembly order none);
+  * the row: the rows whose plant code equals the item's Plant Code (Item `custom_plant_code1`); among them the row
+    naming the item, else the row naming the item's group, else the row naming neither. Two rows at that level: no
+    row (reported). An item with no Plant Code: no row, reported on the order, never guessed;
+  * "Production Plant AMB" (Work Order `production_plant_amb`, a site field that no app ships): the row's plant
+    record, or that of the plant's row naming neither item nor group, when the order's field is empty;
+  * source, WIP, FG warehouse: the row's, when the order's value is empty or equals the Company default the plan put
+    there (`get_default_warehouse`: FG for source and FG, the plan copying FG into source when the BOM has no
+    default source; WIP for WIP), and the row's warehouse belongs to the order's company. The required items that
+    carried the old source warehouse get the new one;
+  * "Skip Material Transfer": set when the row says so and the order does not; then WIP is left as it is (ERPNext's
+    `set_default_warehouse` gives no WIP to such an order) and, as `WorkOrder.before_save` would, each operation's
+    flag follows when the order tracks semi-finished goods.
+
+Every value set, and every reason a rule could not apply, goes into ONE Info comment on the order, with the reason
+and the user. `apply_plant_defaults` is also the contract for the certificates app (TASKS-500 A4).
+"""
+
+import frappe
+from frappe import _
+from frappe.utils import cint
+
+SETTINGS = "AMB Plan Work Order Defaults"
+ROW = "AMB Plan Work Order Plant"
+TABLE = "plants"
+ITEM_PLANT_FIELD = "custom_plant_code1"  # Item "Plant Code" (Select), shipped by amb_w_tds
+WO_PLANT_FIELD = "production_plant_amb"  # Work Order "Production Plant AMB" (Link), a site field
+ROW_FIELDS = (
+    "plant_code",
+    "production_plant",
+    "item_group",
+    "item_code",
+    "source_warehouse",
+    "wip_warehouse",
+    "fg_warehouse",
+    "skip_material_transfer",
+)
+PENDING = "amb_plan_defaults_comment"
+
+
+def plant_rows():
+    """The rows of the settings table, in order; [] when the DocType is not installed yet."""
+    if not frappe.db.exists("DocType", ROW):
+        return []
+    return frappe.get_all(
+        ROW,
+        filters={"parent": SETTINGS, "parenttype": SETTINGS, "parentfield": TABLE},
+        fields=list(ROW_FIELDS),
+        order_by="idx asc",
+    )
+
+
+def _same(a, b):
+    return (a or "").strip().lower() == (b or "").strip().lower()
+
+
+def match_row(rows, plant_code, item_code, item_group):
+    """(row, why): the row for this item, or None and the reason."""
+    of_plant = [r for r in rows if _same(r.get("plant_code"), plant_code)]
+    if not of_plant:
+        return None, _("no row of {0} is for plant {1}").format(_(SETTINGS), plant_code)
+    levels = (
+        [r for r in of_plant if r.get("item_code") == item_code],
+        [r for r in of_plant if not r.get("item_code") and item_group and r.get("item_group") == item_group],
+        [r for r in of_plant if not r.get("item_code") and not r.get("item_group")],
+    )
+    for found in levels:
+        if len(found) == 1:
+            return found[0], ""
+        if len(found) > 1:
+            return None, _("{0} rows of {1} match plant {2} and item {3}: none is applied").format(
+                len(found), _(SETTINGS), plant_code, item_code
+            )
+    return None, _("no row of {0} for plant {1} matches item {2} or its group").format(
+        _(SETTINGS), plant_code, item_code
+    )
+
+
+def _plant_record(rows, row):
+    if row.get("production_plant"):
+        return row.get("production_plant")
+    general = [
+        r
+        for r in rows
+        if _same(r.get("plant_code"), row.get("plant_code")) and not r.get("item_code") and not r.get("item_group")
+    ]
+    return general[0].get("production_plant") if len(general) == 1 else None
+
+
+def _company_defaults(company):
+    from erpnext.manufacturing.doctype.work_order.work_order import get_default_warehouse
+
+    return get_default_warehouse(company) if company else {}
+
+
+def _is_default(value, default):
+    return not value or value == default
+
+
+def _of_company(warehouse, company):
+    return frappe.db.get_value("Warehouse", warehouse, "company") == company
+
+
+def apply_plant_defaults(work_order, reason):
+    """Set the plan defaults of TASKS-500 A3 on `work_order` (a Work Order document, saved or not) and return the
+    list of the field names it set. It changes only fields that still hold the plan's defaults and never saves: the
+    caller saves (a plan-made order is being inserted when the hook calls it). Its history comment is written now for
+    a saved order, and at `after_insert` for a new one. With no row in the settings table it does nothing at all."""
+    rows = plant_rows()
+    if not rows:
+        return []
+    wo = work_order
+    changes, notes = [], []
+
+    def put(fieldname, value):
+        changes.append((fieldname, wo.get(fieldname), value))
+        wo.set(fieldname, value)
+
+    if not wo.get("project"):
+        project = None
+        if wo.get("production_plan"):
+            project = frappe.db.get_value("Production Plan", wo.production_plan, "project")
+        if not project and wo.get("sales_order"):
+            project = frappe.db.get_value("Sales Order", wo.sales_order, "project")
+        if project:
+            put("project", project)
+
+    item = wo.get("production_item")
+    item_meta = frappe.get_meta("Item")
+    fields = ["item_group"] + ([ITEM_PLANT_FIELD] if item_meta.has_field(ITEM_PLANT_FIELD) else [])
+    item_values = (frappe.db.get_value("Item", item, fields, as_dict=True) if item else None) or {}
+    plant_code = (item_values.get(ITEM_PLANT_FIELD) or "").strip()
+    row = None
+    if not plant_code:
+        notes.append(_("item {0} has no Plant Code: the plant and the warehouses were not set").format(item))
+    else:
+        row, why = match_row(rows, plant_code, item, item_values.get("item_group"))
+        if not row:
+            notes.append(why)
+
+    if row:
+        plant = _plant_record(rows, row)
+        if not frappe.get_meta("Work Order").has_field(WO_PLANT_FIELD):
+            notes.append(_("the Work Order has no field Production Plant AMB on this site"))
+        elif not wo.get(WO_PLANT_FIELD):
+            if plant:
+                put(WO_PLANT_FIELD, plant)
+            else:
+                notes.append(_("the row for plant {0} names no Production Plant AMB").format(plant_code))
+
+        defaults = _company_defaults(wo.get("company"))
+        company = wo.get("company")
+
+        def warehouse(fieldname, wanted, default):
+            if not wanted or wo.get(fieldname) == wanted or not _is_default(wo.get(fieldname), default):
+                return False
+            if not _of_company(wanted, company):
+                notes.append(
+                    _("warehouse {0} does not belong to company {1}: {2} not set").format(wanted, company, fieldname)
+                )
+                return False
+            put(fieldname, wanted)
+            return True
+
+        old_source = wo.get("source_warehouse")
+        if warehouse("source_warehouse", row.get("source_warehouse"), defaults.get("fg_warehouse")):
+            for item_row in wo.get("required_items") or []:
+                if not item_row.get("source_warehouse") or item_row.get("source_warehouse") == old_source:
+                    item_row.source_warehouse = wo.source_warehouse
+        warehouse("fg_warehouse", row.get("fg_warehouse"), defaults.get("fg_warehouse"))
+        if cint(row.get("skip_material_transfer")) and not cint(wo.get("skip_transfer")):
+            put("skip_transfer", 1)
+            if cint(wo.get("track_semi_finished_goods")):
+                for op in wo.get("operations") or []:
+                    op.skip_material_transfer = 1
+        if not cint(wo.get("skip_transfer")):
+            warehouse("wip_warehouse", row.get("wip_warehouse"), defaults.get("wip_warehouse"))
+
+    if changes or notes:
+        _history(wo, reason, changes, notes)
+    return [c[0] for c in changes]
+
+
+def _history(wo, reason, changes, notes):
+    parts = [f"{f}: {old or _('(empty)')} -> {new}" for f, old, new in changes]
+    text = _("Plan defaults ({0}) for {1}: {2}").format(
+        reason, frappe.session.user, "; ".join(parts) if parts else _("nothing set")
+    )
+    if notes:
+        text += ". " + _("Not set: {0}").format("; ".join(notes))
+    if wo.is_new():
+        wo.flags[PENDING] = text
+    else:
+        wo.add_comment("Info", text)
+
+
+def is_plan_insert(doc):
+    """A new Work Order the Production Plan is inserting (see the module docstring)."""
+    return bool(doc.get("production_plan")) and bool(doc.flags.get("ignore_validate"))
+
+
+def before_insert(doc, method=None):
+    """Work Order before_insert hook: the plan defaults on a plan-made order. Returns the fields set."""
+    if not is_plan_insert(doc):
+        return None
+    return apply_plant_defaults(doc, _("made by Production Plan {0}").format(doc.production_plan))
+
+
+def after_insert(doc, method=None):
+    """Work Order after_insert hook: the history comment of a new order, once."""
+    text = doc.flags.pop(PENDING, None) if doc.flags.get(PENDING) else None
+    if text:
+        doc.add_comment("Info", text)

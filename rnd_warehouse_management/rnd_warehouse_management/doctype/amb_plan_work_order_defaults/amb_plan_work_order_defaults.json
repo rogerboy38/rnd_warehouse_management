@@ -1,0 +1,53 @@
+{
+ "actions": [],
+ "creation": "2026-12-11 00:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "issingle": 1,
+ "description": "TASKS-500 A3: the plant defaults of Work Orders made by a Production Plan. With no row nothing changes.",
+ "field_order": [
+  "plants"
+ ],
+ "fields": [
+  {
+   "fieldname": "plants",
+   "fieldtype": "Table",
+   "label": "Plants",
+   "options": "AMB Plan Work Order Plant",
+   "description": "Applied when a Production Plan creates a Work Order, only to fields that still hold the plan's default (empty or the Company default). With no row, nothing is changed."
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-11 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "RND Warehouse Management",
+ "name": "AMB Plan Work Order Defaults",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 0,
+   "print": 0,
+   "read": 1,
+   "role": "System Manager",
+   "share": 0,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "delete": 0,
+   "email": 0,
+   "print": 0,
+   "read": 1,
+   "role": "Manufacturing Manager",
+   "share": 0,
+   "write": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}

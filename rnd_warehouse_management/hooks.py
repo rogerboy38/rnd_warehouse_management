@@ -63,7 +63,12 @@ doc_events = {
         "on_update_after_submit": "rnd_warehouse_management.rnd_warehouse_management.stock_entry.on_update_after_submit"
     },
     "Work Order": {
-        "before_insert": "rnd_warehouse_management.rnd_warehouse_management.workflow_utils.reset_workflow_state_on_amend",
+        "before_insert": [
+            "rnd_warehouse_management.rnd_warehouse_management.workflow_utils.reset_workflow_state_on_amend",
+            # TASKS-500 A3: the plant defaults of a plan-made order; inert while "AMB Plan Work Order Defaults" has no row
+            "rnd_warehouse_management.rnd_warehouse_management.plan_defaults.before_insert",
+        ],
+        "after_insert": "rnd_warehouse_management.rnd_warehouse_management.plan_defaults.after_insert",
         "before_save": "rnd_warehouse_management.rnd_warehouse_management.work_order.before_save",
         "on_submit": "rnd_warehouse_management.rnd_warehouse_management.work_order.on_submit"
     },

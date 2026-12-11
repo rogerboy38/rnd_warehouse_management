@@ -1,0 +1,94 @@
+{
+ "actions": [],
+ "creation": "2026-12-11 00:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "plant_code",
+  "production_plant",
+  "item_group",
+  "item_code",
+  "column_break_wh",
+  "source_warehouse",
+  "wip_warehouse",
+  "fg_warehouse",
+  "skip_material_transfer"
+ ],
+ "fields": [
+  {
+   "fieldname": "plant_code",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Plant Code",
+   "reqd": 1,
+   "description": "The item's Plant Code, as written on the Item (for example Mix)."
+  },
+  {
+   "fieldname": "production_plant",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Production Plant AMB",
+   "options": "Production Plant AMB",
+   "description": "Set on the order's Production Plant AMB field when it is empty."
+  },
+  {
+   "fieldname": "item_group",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Item Group",
+   "options": "Item Group",
+   "description": "Only when the plant has more than one target: this row applies to items of this group."
+  },
+  {
+   "fieldname": "item_code",
+   "fieldtype": "Link",
+   "label": "Item",
+   "options": "Item",
+   "description": "Only when the plant has more than one target: this row applies to this item. An item row comes before a group row, a group row before the plant's general row."
+  },
+  {
+   "fieldname": "column_break_wh",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "source_warehouse",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Source Warehouse",
+   "options": "Warehouse"
+  },
+  {
+   "fieldname": "wip_warehouse",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Work-in-Progress Warehouse",
+   "options": "Warehouse"
+  },
+  {
+   "fieldname": "fg_warehouse",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Target Warehouse",
+   "options": "Warehouse"
+  },
+  {
+   "default": "0",
+   "fieldname": "skip_material_transfer",
+   "fieldtype": "Check",
+   "label": "Skip Material Transfer"
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "istable": 1,
+ "links": [],
+ "modified": "2026-12-11 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "RND Warehouse Management",
+ "name": "AMB Plan Work Order Plant",
+ "owner": "Administrator",
+ "permissions": [],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}
