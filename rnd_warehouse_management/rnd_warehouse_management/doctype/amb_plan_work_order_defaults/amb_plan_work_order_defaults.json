@@ -4,7 +4,7 @@
  "doctype": "DocType",
  "engine": "InnoDB",
  "issingle": 1,
- "description": "TASKS-500 A3: the plant defaults of Work Orders made by a Production Plan. With no row nothing changes.",
+ "description": "The plant defaults of Work Orders made by a Production Plan. With no row nothing changes.",
  "field_order": [
   "plants"
  ],

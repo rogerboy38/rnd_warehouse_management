@@ -825,3 +825,23 @@ class TestTranslationsStaySpecific(unittest.TestCase):
     def test_no_generic_row(self):
         for generic in ("Plants", "Plant Code", "(empty)", "nothing set", "Plan defaults", "Item", "Item Group"):
             self.assertNotIn(generic, self.ours())
+
+
+class TestNoTaskReferenceShown(unittest.TestCase):
+    """F8: what a user reads (the new DocTypes' description, labels and help, and es.csv) names no task or round."""
+
+    def test_user_facing_text_names_no_task(self):
+        import csv
+        import json
+        import re
+
+        texts = []
+        for folder in ("amb_plan_work_order_defaults", "amb_plan_work_order_plant"):
+            d = json.load(open(os.path.join(PKG, "doctype", folder, folder + ".json")))
+            texts.append(d.get("description") or "")
+            texts += [f.get(k) or "" for f in d["fields"] for k in ("label", "description")]
+        path = os.path.join(ROOT, "rnd_warehouse_management", "translations", "es.csv")
+        texts += [c for r in csv.reader(open(path, encoding="utf-8")) for c in r[:2]]
+        pattern = re.compile(r"TASKS|REPLY-|\bround\b|ruling", re.I)
+        self.assertGreater(len(texts), 40)
+        self.assertEqual([t for t in texts if pattern.search(t)], [])
