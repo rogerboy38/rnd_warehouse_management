@@ -274,6 +274,8 @@ class Site:
         orders=None,
         companies=None,
         tree=None,
+        groups=(),
+        disabled=(),
     ):
         self.rows = list(rows)
         self.items = items if items is not None else {"ITEM-MIX": {"item_group": "Powders", pd.ITEM_PLANT_FIELD: "Mix"}}
@@ -283,6 +285,7 @@ class Site:
         self.companies = companies or {}
         # Item Group nested set: name -> (lft, rgt)
         self.tree = tree or {}
+        self.groups, self.disabled = set(groups), set(disabled)
         self.item_reads = []
 
     def frappe(self):
@@ -320,7 +323,12 @@ class Site:
             if dt == "Sales Order":
                 return self.orders.get(name)
             if dt == "Warehouse":
-                return self.companies.get(name, "CO")
+                assert list(field) == ["company", "is_group", "disabled"] and as_dict
+                return {
+                    "company": self.companies.get(name, "CO"),
+                    "is_group": int(name in self.groups),
+                    "disabled": int(name in self.disabled),
+                }
             if dt == "Item Group":
                 b = self.tree.get(name)
                 return None if b is None else {"lft": b[0], "rgt": b[1]}
@@ -690,6 +698,28 @@ class TestFixRound(unittest.TestCase):
         self.assertIn("required_items.source_warehouse: 1 -> MIX-SRC", text)
         self.assertIn("operations.skip_material_transfer: 2 -> 1", text)
 
+    def test_g3_operations_already_flagged_are_not_counted(self):
+        wo = WO(
+            track_semi_finished_goods=1,
+            operations=[
+                frappe._dict(skip_material_transfer=1),
+                frappe._dict(skip_material_transfer=0),
+                frappe._dict(skip_material_transfer=1),
+            ],
+        )
+        Site(rows=[row(skip_material_transfer=1)]).run(wo)
+        self.assertIn("operations.skip_material_transfer: 1 -> 1", comment(wo))
+        self.assertEqual([op.skip_material_transfer for op in wo.operations], [1, 1, 1])
+
+    def test_g1_a_warehouse_made_group_or_disabled_after_the_row_is_not_set(self):
+        for kw in ({"groups": ("MIX-FG",)}, {"disabled": ("MIX-FG",)}):
+            wo = WO(project="P")
+            got = Site(rows=[row()], **kw).run(wo)
+            self.assertNotIn("fg_warehouse", got)
+            self.assertEqual(wo.fg_warehouse, "FG-DEFAULT")
+            self.assertIn("source_warehouse", got)  # the other warehouses still apply
+            self.assertIn("warehouse MIX-FG is a group or disabled: fg_warehouse not set", comment(wo))
+
     def test_f2_no_child_row_changed_no_child_line(self):
         wo = WO(project="P", required_items=[frappe._dict(source_warehouse="OTHER")])
         Site(rows=[row()]).run(wo)
@@ -845,3 +875,21 @@ class TestNoTaskReferenceShown(unittest.TestCase):
         pattern = re.compile(r"TASKS|REPLY-|\bround\b|ruling", re.I)
         self.assertGreater(len(texts), 40)
         self.assertEqual([t for t in texts if pattern.search(t)], [])
+
+
+class TestThePlantLabel(unittest.TestCase):
+    """G2: the child's plant field carries a feature-specific label with its own Spanish row (the generic "Plant
+    Code" row stays out: translations are site-wide)."""
+
+    def test_label_and_its_spanish_row(self):
+        import csv
+        import json
+
+        folder = "amb_plan_work_order_plant"
+        d = json.load(open(os.path.join(PKG, "doctype", folder, folder + ".json")))
+        (field,) = [f for f in d["fields"] if f["fieldname"] == "plant_code"]
+        self.assertEqual(field["label"], "Plant (Item Plant Code)")
+        path = os.path.join(ROOT, "rnd_warehouse_management", "translations", "es.csv")
+        keys = {r[0]: r[1] for r in csv.reader(open(path, encoding="utf-8"))}
+        self.assertTrue(keys.get(field["label"]))
+        self.assertNotIn("Plant Code", keys)

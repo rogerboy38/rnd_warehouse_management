@@ -20,7 +20,7 @@
    "fieldname": "plant_code",
    "fieldtype": "Data",
    "in_list_view": 1,
-   "label": "Plant Code",
+   "label": "Plant (Item Plant Code)",
    "reqd": 1,
    "description": "The item's Plant Code, as written on the Item (for example Mix)."
   },

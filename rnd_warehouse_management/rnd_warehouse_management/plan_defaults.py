@@ -142,8 +142,9 @@ def _is_default(value, default):
     return not value or value == default
 
 
-def _of_company(warehouse, company):
-    return frappe.db.get_value("Warehouse", warehouse, "company") == company
+def _warehouse_state(warehouse):
+    """company, is_group, disabled of a Warehouse; {} when it does not exist."""
+    return frappe.db.get_value("Warehouse", warehouse, ["company", "is_group", "disabled"], as_dict=True) or {}
 
 
 def apply_plant_defaults(work_order, reason, plant_code=None):
@@ -205,10 +206,16 @@ def apply_plant_defaults(work_order, reason, plant_code=None):
         def warehouse(fieldname, wanted, default):
             if not wanted or wo.get(fieldname) == wanted or not _is_default(wo.get(fieldname), default):
                 return False
-            if not _of_company(wanted, company):
+            state = _warehouse_state(wanted)
+            if state.get("company") != company:
                 notes.append(
                     _("warehouse {0} does not belong to company {1}: {2} not set").format(wanted, company, fieldname)
                 )
+                return False
+            # the form refuses these, but a warehouse can become a group or be disabled after the row was saved, and
+            # ERPNext's validate does not run on a plan's insert to stop it there
+            if cint(state.get("is_group")) or cint(state.get("disabled")):
+                notes.append(_("warehouse {0} is a group or disabled: {1} not set").format(wanted, fieldname))
                 return False
             put(fieldname, wanted)
             return True
