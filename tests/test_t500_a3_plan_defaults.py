@@ -204,7 +204,9 @@ class TestHooksPy(unittest.TestCase):
         import inspect
 
         mod = importlib.import_module("rnd_warehouse_management.rnd_warehouse_management.plan_defaults")
-        self.assertEqual(list(inspect.signature(mod.apply_plant_defaults).parameters), ["work_order", "reason"])
+        params = inspect.signature(mod.apply_plant_defaults).parameters
+        self.assertEqual(list(params), ["work_order", "reason", "plant_code"])
+        self.assertIs(params["plant_code"].default, None)  # the two-argument call of A3 keeps working
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -263,7 +265,15 @@ def row(plant_code="Mix", **kw):
 
 class Site:
     def __init__(
-        self, rows=(), items=None, wo_has_plant=True, item_has_plant=True, plans=None, orders=None, companies=None
+        self,
+        rows=(),
+        items=None,
+        wo_has_plant=True,
+        item_has_plant=True,
+        plans=None,
+        orders=None,
+        companies=None,
+        tree=None,
     ):
         self.rows = list(rows)
         self.items = items if items is not None else {"ITEM-MIX": {"item_group": "Powders", pd.ITEM_PLANT_FIELD: "Mix"}}
@@ -271,12 +281,25 @@ class Site:
         self.plans = plans or {"PP-1": "PROJ-PLAN"}
         self.orders = orders or {}
         self.companies = companies or {}
+        # Item Group nested set: name -> (lft, rgt)
+        self.tree = tree or {}
+        self.item_reads = []
 
     def frappe(self):
         f = mock.MagicMock()
         f.session.user = "planner@example.invalid"
         f.db.exists.return_value = True
-        f.get_all.side_effect = lambda dt, **k: [frappe._dict(r) for r in self.rows]
+
+        def get_all(dt, filters=None, pluck=None, order_by=None, **k):
+            if dt == "Item Group":
+                assert pluck == "name" and order_by == "lft desc"
+                assert filters["lft"][0] == "<" and filters["rgt"][0] == ">", filters  # ancestors, not descendants
+                lft, rgt = filters["lft"][1], filters["rgt"][1]
+                found = [(v[0], n) for n, v in self.tree.items() if v[0] < lft and v[1] > rgt]
+                return [n for _l, n in sorted(found, reverse=True)]
+            return [frappe._dict(r) for r in self.rows]
+
+        f.get_all.side_effect = get_all
 
         def get_meta(dt):
             m = mock.MagicMock()
@@ -289,6 +312,7 @@ class Site:
 
         def get_value(dt, name, field=None, as_dict=False):
             if dt == "Item":
+                self.item_reads.append(list(field))
                 v = self.items.get(name)
                 return None if v is None else {k: v.get(k) for k in field}
             if dt == "Production Plan":
@@ -297,6 +321,9 @@ class Site:
                 return self.orders.get(name)
             if dt == "Warehouse":
                 return self.companies.get(name, "CO")
+            if dt == "Item Group":
+                b = self.tree.get(name)
+                return None if b is None else {"lft": b[0], "rgt": b[1]}
             raise AssertionError((dt, name, field))
 
         f.db.get_value.side_effect = get_value
@@ -315,7 +342,7 @@ class Site:
             pd.after_insert(wo, "after_insert")
         return out
 
-    def apply(self, wo, reason="test"):
+    def apply(self, wo, reason="test", **kw):
         f = self.frappe()
         with (
             mock.patch.object(pd, "frappe", f),
@@ -324,7 +351,7 @@ class Site:
                 pd, "_company_defaults", lambda company: {"wip_warehouse": "WIP-DEFAULT", "fg_warehouse": "FG-DEFAULT"}
             ),
         ):
-            return pd.apply_plant_defaults(wo, reason)
+            return pd.apply_plant_defaults(wo, reason, **kw)
 
 
 def comment(wo):
@@ -381,8 +408,8 @@ class TestAPlanMadeOrder(unittest.TestCase):
             "made by Production Plan PP-1",
             "planner@example.invalid",
             "fg_warehouse: FG-DEFAULT -> MIX-FG",
-            "production_plant_amb: (empty) -> PLANT-1",
-            "project: (empty) -> PROJ-PLAN",
+            "production_plant_amb: - -> PLANT-1",
+            "project: - -> PROJ-PLAN",
         ):
             self.assertIn(part, text)
 
@@ -449,7 +476,11 @@ class TestAPlanMadeOrder(unittest.TestCase):
     def test_no_row_for_the_plant_is_reported(self):
         wo = WO(project="P")
         self.assertEqual(Site(rows=[row("Dry")]).run(wo), [])
-        self.assertIn("no row of AMB Plan Work Order Defaults is for plant Mix", comment(wo))
+        text = comment(wo)
+        self.assertIn("no row of AMB Plan Work Order Defaults is for plant Mix", text)
+        self.assertTrue(
+            text.startswith("Work Order plant defaults (made by Production Plan PP-1) set nothing for planner@"), text
+        )
 
     def test_the_plant_code_matches_without_case_or_spaces(self):
         wo = WO(project="P")
@@ -532,13 +563,16 @@ class TestWarehouseRules(unittest.TestCase):
 
 
 class TestTheSettingsForm(unittest.TestCase):
-    def validate(self, rows):
+    def validate(self, rows, groups=(), disabled=()):
         doc = mock.MagicMock()
         doc.get.side_effect = (
             lambda k: [frappe._dict(r, idx=i + 1) for i, r in enumerate(rows)] if k == "plants" else None
         )
         f = mock.MagicMock()
         f.throw.side_effect = RuntimeError
+        f.db.get_value.side_effect = lambda dt, name, fields, as_dict=False: (
+            {"is_group": int(name in groups), "disabled": int(name in disabled)} if dt == "Warehouse" else None
+        )
         with mock.patch.object(settings_mod, "frappe", f), mock.patch.object(settings_mod, "_", lambda x: x):
             settings_mod.AMBPlanWorkOrderDefaults.validate(doc)
 
@@ -550,6 +584,30 @@ class TestTheSettingsForm(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.validate([row(), row(" MIX")])
         self.validate([row(), row(item_group="G"), row("Dry")])
+
+    def test_a_group_or_disabled_warehouse_is_refused(self):
+        """F4: a plan inserts with ERPNext's validate skipped, so the form is where such a warehouse is stopped."""
+        self.validate([row()])
+        for field in ("source_warehouse", "wip_warehouse", "fg_warehouse"):
+            with self.assertRaises(RuntimeError):
+                self.validate([row(**{field: "GROUP-WH"})], groups=("GROUP-WH",))
+            with self.assertRaises(RuntimeError):
+                self.validate([row(**{field: "OLD-WH"})], disabled=("OLD-WH",))
+
+    def test_match_row_relies_on_these_checks(self):
+        """Defensive: the two shapes the form refuses would make match_row ambiguous or let an item row also carry a
+        group; if the form stops refusing them, this test and match_row's docstring must be revisited together."""
+        with self.assertRaises(RuntimeError):
+            self.validate([row(item_code="I", item_group="G")])
+        with self.assertRaises(RuntimeError):
+            self.validate([row(item_group="G"), row(item_group="G")])
+        with (
+            mock.patch.object(pd, "frappe", Site(tree={"G": (2, 3)}).frappe()),
+            mock.patch.object(pd, "_", lambda x: x),
+        ):
+            got, why = pd.match_row([row(item_group="G"), row(item_group="G")], "Mix", "I", "G")
+        self.assertIsNone(got)
+        self.assertIn("2 rows", why)
 
 
 class TestTheDocTypes(unittest.TestCase):
@@ -610,3 +668,160 @@ class TestCompanyDefaults(unittest.TestCase):
             self.assertEqual(pd._company_defaults("CO"), {"wip_warehouse": "W", "fg_warehouse": "F"})
             fake.get_default_warehouse.assert_called_once_with("CO")
             self.assertEqual(pd._company_defaults(None), {})
+
+
+class TestFixRound(unittest.TestCase):
+    """The second read's fixes F1, F2, F3, F7."""
+
+    def test_f1_a_row_with_skip_off_leaves_an_orders_skip_on(self):
+        wo = WO(project="P", skip_transfer=1)
+        got = Site(rows=[row(skip_material_transfer=0)]).run(wo)
+        self.assertEqual(wo.skip_transfer, 1)
+        self.assertNotIn("skip_transfer", got)
+        self.assertNotIn("wip_warehouse", got)
+
+    def test_f2_child_rows_set_are_in_the_comment(self):
+        wo = WO(
+            track_semi_finished_goods=1,
+            operations=[frappe._dict(skip_material_transfer=0), frappe._dict(skip_material_transfer=0)],
+        )
+        Site(rows=[row(skip_material_transfer=1)]).run(wo)
+        text = comment(wo)
+        self.assertIn("required_items.source_warehouse: 1 -> MIX-SRC", text)
+        self.assertIn("operations.skip_material_transfer: 2 -> 1", text)
+
+    def test_f2_no_child_row_changed_no_child_line(self):
+        wo = WO(project="P", required_items=[frappe._dict(source_warehouse="OTHER")])
+        Site(rows=[row()]).run(wo)
+        self.assertNotIn("required_items", comment(wo))
+
+    TREE = {"All": (1, 20), "Foods": (2, 15), "Powders": (3, 8), "Fine": (4, 5)}
+
+    def group_rows(self, *groups):
+        return [row(fg_warehouse="GENERAL-FG")] + [
+            row(item_group=g, fg_warehouse=f"{g}-FG", production_plant=None) for g in groups
+        ]
+
+    def run_item(self, group, rows):
+        wo = WO(project="P")
+        Site(rows=rows, items={"ITEM-MIX": {"item_group": group, pd.ITEM_PLANT_FIELD: "Mix"}}, tree=self.TREE).run(wo)
+        return wo.fg_warehouse
+
+    def test_f3_an_ancestor_groups_row_applies_nearest_first(self):
+        self.assertEqual(self.run_item("Fine", self.group_rows("Foods")), "Foods-FG")
+        self.assertEqual(self.run_item("Fine", self.group_rows("All", "Powders", "Foods")), "Powders-FG")
+        self.assertEqual(self.run_item("Fine", self.group_rows("All")), "All-FG")
+        # rows listed in another order: the same answer (the order of the table plays no part)
+        self.assertEqual(self.run_item("Fine", list(reversed(self.group_rows("Foods", "Powders")))), "Powders-FG")
+
+    def test_f3_the_items_own_group_before_any_ancestor(self):
+        self.assertEqual(self.run_item("Fine", self.group_rows("Powders", "Fine")), "Fine-FG")
+
+    def test_f3_a_group_not_above_the_item_does_not_match(self):
+        tree = dict(self.TREE, Liquids=(16, 19))
+        wo = WO(project="P")
+        Site(rows=self.group_rows("Liquids"), tree=tree).run(wo)
+        self.assertEqual(wo.fg_warehouse, "GENERAL-FG")
+
+    def test_f3_the_chain(self):
+        f = Site(tree=self.TREE).frappe()
+        with mock.patch.object(pd, "frappe", f):
+            self.assertEqual(pd.group_chain("Fine"), ["Fine", "Powders", "Foods", "All"])
+            self.assertEqual(pd.group_chain("Unknown"), ["Unknown"])
+            self.assertEqual(pd.group_chain(None), [])
+
+    def test_f3_no_group_row_reads_no_tree(self):
+        f = Site(rows=[row()], tree=self.TREE).frappe()
+        with mock.patch.object(pd, "frappe", f), mock.patch.object(pd, "_", lambda x: x):
+            pd.match_row([row()], "Mix", "ITEM-MIX", "Fine")
+        self.assertFalse([c for c in f.db.get_value.call_args_list if c.args[0] == "Item Group"])
+
+    def test_f7_a_given_plant_picks_its_row_not_the_items(self):
+        site = Site(rows=[row("Mix"), row("Dry", production_plant="PLANT-DRY", fg_warehouse="DRY-FG")])
+        site.items = {"ITEM-MIX": {"item_group": "Powders", pd.ITEM_PLANT_FIELD: "Dry"}}
+        wo = WO(new=False, production_plan=None, project="P")
+        got = site.apply(wo, "formula release", plant_code="Mix")
+        self.assertIn("production_plant_amb", got)
+        self.assertEqual((wo.production_plant_amb, wo.fg_warehouse), ("PLANT-1", "MIX-FG"))
+        self.assertNotIn(pd.ITEM_PLANT_FIELD, [f for read in site.item_reads for f in read])
+
+    def test_f7_without_it_the_items_plant_code_still_decides(self):
+        site = Site(rows=[row("Mix"), row("Dry", production_plant="PLANT-DRY", fg_warehouse="DRY-FG")])
+        site.items = {"ITEM-MIX": {"item_group": "Powders", pd.ITEM_PLANT_FIELD: "Dry"}}
+        wo = WO(new=False, project="P")
+        site.apply(wo, "x")
+        self.assertEqual((wo.production_plant_amb, wo.fg_warehouse), ("PLANT-DRY", "DRY-FG"))
+
+    def test_f7_a_given_plant_works_for_an_item_with_no_plant_code(self):
+        site = Site(rows=[row("Mix")], items={"ITEM-MIX": {"item_group": "Powders"}})
+        wo = WO(new=False, project="P")
+        site.apply(wo, "x", plant_code="Mix")
+        self.assertEqual(wo.fg_warehouse, "MIX-FG")
+
+    def test_f7_a_given_plant_does_not_replace_a_set_plant(self):
+        wo = WO(new=False, project="P", production_plant_amb="PLANT-SET")
+        got = Site(rows=[row("Mix")]).apply(wo, "x", plant_code="Mix")
+        self.assertNotIn("production_plant_amb", got)
+        self.assertEqual(wo.production_plant_amb, "PLANT-SET")
+
+    def test_f7_the_comment_names_the_callers_reason_not_the_plan(self):
+        wo = WO(new=False, production_plan=None, project="P")
+        Site(rows=[row()]).apply(wo, "formula FORM-1 released", plant_code="Mix")
+        text = comment(wo)
+        self.assertTrue(text.startswith("Work Order plant defaults (formula FORM-1 released) set for "), text)
+        self.assertNotIn("Plan defaults", text)
+        self.assertNotIn("Production Plan", text)
+
+    def test_f7_a_plan_insert_says_so_through_its_reason(self):
+        wo = WO()
+        Site(rows=[row()]).run(wo)
+        self.assertTrue(comment(wo).startswith("Work Order plant defaults (made by Production Plan PP-1) set for "))
+
+
+class TestTranslationsStaySpecific(unittest.TestCase):
+    """F6: translations are site-wide. No row of this app's es.csv may be a source string that frappe, erpnext or the
+    two sibling apps already translate, or a generic word."""
+
+    SOURCES = (
+        "/home/frappe/frappe-bench/apps/frappe/frappe/locale/es.po",
+        "/home/frappe/frappe-bench/apps/erpnext/erpnext/locale/es.po",
+        "/home/frappe/t42/t500/wt-spc/amb_w_spc/translations/es.csv",
+        "/home/frappe/t42/t500/wt-tds/amb_w_tds/translations/es.csv",
+    )
+
+    @staticmethod
+    def existing(path):
+        import csv
+
+        if path.endswith(".csv"):
+            return {r[0] for r in csv.reader(open(path, encoding="utf-8")) if r}
+        ids, cur = set(), None
+        for line in open(path, encoding="utf-8"):
+            line = line.rstrip("\n")
+            if line.startswith("msgid "):
+                cur = [line[6:]]
+            elif cur is not None and line.startswith('"'):
+                cur.append(line)
+            else:
+                if cur is not None:
+                    ids.add("".join(ast.literal_eval(x) for x in cur))
+                cur = None
+        return ids
+
+    def ours(self):
+        import csv
+
+        path = os.path.join(ROOT, "rnd_warehouse_management", "translations", "es.csv")
+        return [r[0] for r in csv.reader(open(path, encoding="utf-8")) if r]
+
+    def test_no_row_is_already_a_source_elsewhere(self):
+        paths = [p for p in self.SOURCES if os.path.exists(p)]
+        if not paths:
+            self.skipTest("no translation source of the bench is here")
+        existing = set().union(*(self.existing(p) for p in paths))
+        self.assertIn("Work Order", existing)  # the instrument sees a word it must see
+        self.assertEqual([o for o in self.ours() if o in existing], [])
+
+    def test_no_generic_row(self):
+        for generic in ("Plants", "Plant Code", "(empty)", "nothing set", "Plan defaults", "Item", "Item Group"):
+            self.assertNotIn(generic, self.ours())

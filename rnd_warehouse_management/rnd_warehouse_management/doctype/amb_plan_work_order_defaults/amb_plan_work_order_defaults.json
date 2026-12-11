@@ -12,7 +12,7 @@
   {
    "fieldname": "plants",
    "fieldtype": "Table",
-   "label": "Plants",
+   "label": "Plan Work Order plants",
    "options": "AMB Plan Work Order Plant",
    "description": "Applied when a Production Plan creates a Work Order, only to fields that still hold the plan's default (empty or the Company default). With no row, nothing is changed."
   }

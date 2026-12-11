@@ -38,7 +38,7 @@
    "in_list_view": 1,
    "label": "Item Group",
    "options": "Item Group",
-   "description": "Only when the plant has more than one target: this row applies to items of this group."
+   "description": "Only when the plant has more than one target: this row applies to items of this group or of a group below it; the nearest group wins."
   },
   {
    "fieldname": "item_code",
