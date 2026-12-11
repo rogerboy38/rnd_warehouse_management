@@ -83,6 +83,21 @@ def row_batches(row):
 	return list(by_batch.items())
 
 
+def row_as_posted(doc, row):
+	"""The row as it was stored before this cancel. TASKS-500 A6 (REPLY-482d point 1): ERPNext's own `on_cancel`
+	(`StockController.delete_auto_created_batches`, ERPNext 16.17.0) empties `batch_no` and `serial_and_batch_bundle`
+	of every row before the gate's `on_cancel` hook runs (Frappe runs the controller method first, then the doc
+	events), so a cancel judged there saw no lot on any row and refused every lot-tracked row, even a Passed lot.
+	Frappe loads the stored document before a cancel (`check_if_latest` -> `load_doc_before_save`), so the stored row
+	still names the lot; its bundle is marked cancelled, not deleted. None when there is no stored copy."""
+	prev = getattr(row, "_doc_before_save", None)
+	if prev is None and callable(getattr(doc, "get_doc_before_save", None)):
+		before = doc.get_doc_before_save()
+		if before is not None:
+			prev = next((r for r in (before.get("items") or []) if r.get("name") and r.get("name") == row.get("name")), None)
+	return prev
+
+
 _FIELDS_KEY = ("Batch AMB", "fields")  # a tuple: never a record name
 
 
@@ -224,6 +239,10 @@ def refusals(doc, reverse=False):
 			continue
 		wh = row.get("t_warehouse") if reverse else row.get("s_warehouse")
 		batches = row_batches(row)
+		if not batches and reverse:
+			prev = row_as_posted(doc, row)
+			if prev is not None:
+				batches = row_batches(prev)
 		if not batches:
 			if frappe.db.get_value("Item", row.get("item_code"), "has_batch_no"):
 				out.append((row.get("item_code"), wh, _("no lot is named on the row"), "no lot named", abs(row.get("qty") or 0)))

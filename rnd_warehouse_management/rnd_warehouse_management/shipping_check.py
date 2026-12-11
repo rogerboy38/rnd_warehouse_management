@@ -101,9 +101,13 @@ TDS_APP = "amb_w_tds"
 STANDING_RULE = "amb_w_tds.certificate_rules.standing_certificates"
 
 
+def _tds_installed():
+	return TDS_APP in frappe.get_installed_apps()
+
+
 def _standing_rule():
 	"""The certificates app's rule, or None when that app is not installed or does not provide it."""
-	if TDS_APP not in frappe.get_installed_apps():
+	if not _tds_installed():
 		return None
 	try:
 		return frappe.get_attr("amb_w_tds.certificate_rules.standing_certificates")
@@ -159,6 +163,14 @@ def lot_verdict(batch, customer, cache):
 	names = _chain(amb, cache)
 	governing = governing_certificates(names)
 	if governing is None:
+		# TASKS-500 A6 (REPLY-482d point 3): say which of the two it is; both refuse, as before
+		if _tds_installed():
+			return (
+				2,
+				_("the certificates app (amb_w_tds) is installed but does not provide its certificate rule ({0}): no certificate can be judged").format(STANDING_RULE),
+				"no certificate rule",
+				amb,
+			)
 		return 2, _("the certificates app (amb_w_tds) is not installed: no certificate can be judged"), "no certificates app", amb
 	record, standing = governing
 	if not record:
