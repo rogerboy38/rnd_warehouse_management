@@ -93,15 +93,19 @@ def group_chain(item_group):
     )
 
 
-def match_row(rows, plant_code, item_code, item_group):
+def match_row(rows, plant_code, item_code, item_group, lang=None):
     """(row, why): the row for this item, or None and the reason.
+
+    `why` is translated at its source (this app's translations/es.csv), in `lang` when given (e.g. "es" for a reader
+    that answers in Spanish whatever the session's language), else in the session's language as before.
 
     This relies on the Single's `validate` (AMBPlanWorkOrderDefaults): no row names both an item and an item group,
     and no two rows share (plant code, item, item group). Two rows at one level can therefore only come from data
     written around that validate; they are reported and neither is applied."""
+    kw = {"lang": lang} if lang else {}  # no `lang`: exactly the call made before (the session's language)
     of_plant = [r for r in rows if _same(r.get("plant_code"), plant_code)]
     if not of_plant:
-        return None, _("no row of {0} is for plant {1}").format(_(SETTINGS), plant_code)
+        return None, _("no row of {0} is for plant {1}", **kw).format(_(SETTINGS, **kw), plant_code)
     group_rows = [r for r in of_plant if not r.get("item_code") and r.get("item_group")]
     chain = group_chain(item_group) if group_rows else []
     levels = (
@@ -113,11 +117,11 @@ def match_row(rows, plant_code, item_code, item_group):
         if len(found) == 1:
             return found[0], ""
         if len(found) > 1:
-            return None, _("{0} rows of {1} match plant {2} and item {3}: none is applied").format(
-                len(found), _(SETTINGS), plant_code, item_code
+            return None, _("{0} rows of {1} match plant {2} and item {3}: none is applied", **kw).format(
+                len(found), _(SETTINGS, **kw), plant_code, item_code
             )
-    return None, _("no row of {0} for plant {1} matches item {2} or its group").format(
-        _(SETTINGS), plant_code, item_code
+    return None, _("no row of {0} for plant {1} matches item {2} or its group", **kw).format(
+        _(SETTINGS, **kw), plant_code, item_code
     )
 
 
