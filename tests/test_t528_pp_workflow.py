@@ -39,6 +39,7 @@ import frappe.model.document as fdoc  # noqa: E402
 import frappe.model.workflow as fw  # noqa: E402
 import frappe.permissions as perms  # noqa: E402
 import frappe.utils.messages as fmessages  # noqa: E402
+from frappe.core.doctype.version.version import Version  # noqa: E402
 from frappe.model.document import Document  # noqa: E402
 
 from rnd_warehouse_management.rnd_warehouse_management import pp_workflow as W  # noqa: E402
@@ -174,6 +175,7 @@ class Plan(Document):
 
     def run_post_save_methods(self):
         self._site.events.append(("saved", self.name, self.get("_action")))
+        self.save_version()  # Frappe's own (document.py): returns at once while the meta's track_changes is off
 
     def _validate(self):
         # Frappe's own step of `_validate` that concerns the workflow (the field-level ones need the meta's fields)
@@ -207,10 +209,12 @@ class Plan(Document):
 class Site:
     """The plans, the users and their roles, the active workflow, and Frappe's real code around them."""
 
-    def __init__(self, active=True, hooks_on=True, workflow=None, extra_rows=None):
+    def __init__(self, active=True, hooks_on=True, workflow=None, extra_rows=None, track_changes=0):
         self.store = {}
         self.events = []
         self.comments = []
+        self.versions = []
+        self.track_changes = track_changes
         self.n = 0
         self.active = active
         self.workflow = workflow or workflow_from_spec()
@@ -228,9 +232,17 @@ class Site:
             is_submittable=1,
             queue_in_background=0,
             track_seen=0,
-            track_changes=0,
+            track_changes=track_changes,
             get_workflow=lambda: fw.get_workflow_name(W.DOCTYPE),
+            # the plan's fields Version's get_diff walks: the two the workflow writes, as the site has them (Workflow's
+            # on_update makes workflow_state a Link to Workflow State; the asserter makes the confirmer a Link to User)
+            fields=[
+                frappe._dict(fieldname="status", fieldtype="Select", options="Draft\nSubmitted\nCancelled"),
+                frappe._dict(fieldname="workflow_state", fieldtype="Link", options="Workflow State", hidden=1),
+                frappe._dict(fieldname=W.CONFIRMER_FIELD, fieldtype="Link", options="User", hidden=1),
+            ],
         )
+        self.meta.get_field = lambda f: next((df for df in self.meta.fields if df.fieldname == f), None)
         events = {ev: (p if isinstance(p, list) else [p]) for ev, p in hooks.doc_events.get(W.DOCTYPE, {}).items()}
         self.doc_events = {W.DOCTYPE: events if hooks_on else {}}
 
@@ -280,10 +292,19 @@ class Site:
         raise AssertionError(f"unexpected get_doc{args}")
 
     def new_doc(self, doctype, **data):
+        if doctype == "Version":  # Frappe's real Version controller; its insert is caught here
+            version = Version.__new__(Version)
+            version.__dict__.update(doctype="Version", flags=frappe._dict(), _site=self)
+            return version
         plan = Plan(self, data)
         plan.__dict__["__islocal"] = 1
         plan.__dict__["owner"] = frappe.session.user
         return plan
+
+    def get_meta(self, doctype, cached=True):
+        if doctype == W.DOCTYPE:
+            return self.meta
+        return frappe._dict(name=doctype, show_title_field_in_link=0)  # Workflow State, User: as in their JSON
 
     def rows(self):
         rows = standard_pp_rows()
@@ -304,9 +325,10 @@ class Site:
             k: getattr(frappe.local, k, None)
             for k in ("flags", "message_log", "session", "lang", "role_permissions", "form_dict", "request")
         }
-        frappe.local.flags = frappe._dict(in_install="rnd_test", currently_saving=[])
+        # in_install also stops save_version: a site with Track Changes on is a site after install
+        frappe.local.flags = frappe._dict(in_install=None if self.track_changes else "rnd_test", currently_saving=[])
         frappe.local.message_log = []
-        frappe.local.session = frappe._dict(user="Administrator")
+        frappe.local.session = frappe._dict(user="Administrator", data=frappe._dict())
         frappe.local.lang = "en"
         frappe.local.role_permissions = {}
         frappe.local.form_dict = frappe._dict()
@@ -316,6 +338,17 @@ class Site:
             mock.patch.object(frappe, "get_cached_doc", side_effect=lambda dt, name=None, **k: self.workflow),
             mock.patch.object(frappe, "get_doc", side_effect=self.get_doc),
             mock.patch.object(frappe, "new_doc", side_effect=self.new_doc),
+            mock.patch.object(frappe, "in_test", False),
+            # get_attr asks for the installed apps once in_install is off (the Track Changes site)
+            mock.patch.object(
+                frappe, "get_installed_apps", lambda **k: ["frappe", "erpnext", "rnd_warehouse_management"]
+            ),  # `_save` sets flags.ignore_version = frappe.in_test
+            mock.patch.object(
+                Version,
+                "insert",
+                lambda version, **k: self.versions.append((version.ref_doctype, version.docname, version.get_data())),
+            ),
+            mock.patch.object(frappe, "get_meta", side_effect=self.get_meta),
             mock.patch.object(
                 frappe,
                 "get_roles",
@@ -355,7 +388,7 @@ class Site:
 
     # --- acting as a user
     def as_user(self, user):
-        frappe.local.session = frappe._dict(user=user)
+        frappe.local.session = frappe._dict(user=user, data=frappe._dict())
         frappe.local.role_permissions = {}
         frappe.local.message_log = []
 
@@ -661,6 +694,60 @@ ROUTES = {
     "server submit()": route_server,
     "server submit() under ignore_validate": route_server_ignore_validate,
 }
+
+
+class TestVersionsOnceTrackChangesIsOn(unittest.TestCase):
+    """C2 reads Version rows. With Track Changes on (what `enable` sets), Frappe's own save_version and Version's
+    get_diff write one Version per workflow step, carrying workflow_state old -> new; with it off, none."""
+
+    def changed(self, s):
+        return [{c[0]: (c[1], c[2]) for c in data["changed"]} for _dt, _name, data in s.versions]
+
+    def test_each_confirmation_and_send_back_leaves_a_version_of_workflow_state(self):
+        with Site(track_changes=1) as s:
+            name = s.add(owner="u-planner")
+            s.act("u-planner", name, W.REQUEST)
+            s.act("u-prod", name, W.CONFIRM_PRODUCTION)
+            s.act("u-qual", name, W.CONFIRM_QUALITY)
+            s.act("u-qual", name, W.SEND_BACK)
+            self.assertEqual({(dt, n) for dt, n, _d in s.versions}, {(W.DOCTYPE, name)})
+            self.assertEqual(
+                self.changed(s),
+                [
+                    {"workflow_state": ("Draft", "Awaiting Production")},
+                    {"workflow_state": ("Awaiting Production", "Awaiting Quality"), W.CONFIRMER_FIELD: ("", "u-prod")},
+                    {"workflow_state": ("Awaiting Quality", "Confirmed")},
+                    {"workflow_state": ("Confirmed", "Draft"), W.CONFIRMER_FIELD: ("u-prod", "")},
+                ],
+            )
+
+    def test_the_submit_leaves_one_too(self):
+        with Site(track_changes=1) as s:
+            name = s.to_confirmed()
+            s.act("u-planner", name, W.SUBMIT)
+            last = self.changed(s)[-1]
+            self.assertEqual(last["workflow_state"], ("Confirmed", "Submitted"))
+            self.assertEqual(last["docstatus"], (0, 1))
+
+    def test_with_track_changes_off_no_version(self):
+        with Site() as s:
+            s.to_confirmed()
+            self.assertEqual(s.versions, [])
+
+    def test_the_workflow_comment_is_the_next_state_name_in_the_actors_language(self):
+        # apply_workflow ends with doc.add_comment("Workflow", _(next_state.state)): `_` at that moment, i.e. in the
+        # language of the acting user's request (frappe.local.lang)
+        with Site() as s:
+            name = s.add(owner="u-planner")
+            with mock.patch.object(fw, "_", side_effect=lambda text, *a, **k: f"{frappe.local.lang}:{text}"):
+                frappe.local.lang = "es"
+                s.act("u-planner", name, W.REQUEST)
+                frappe.local.lang = "en"
+                s.act("u-prod", name, W.CONFIRM_PRODUCTION)
+            self.assertEqual(
+                [(c[1], c[2], c[3]) for c in s.comments],
+                [("Workflow", "es:Awaiting Production", "u-planner"), ("Workflow", "en:Awaiting Quality", "u-prod")],
+            )
 
 
 class TestNoSubmitWithoutBothConfirmations(unittest.TestCase):

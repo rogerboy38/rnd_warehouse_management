@@ -70,15 +70,20 @@ class Rec(frappe._dict):
     def set(self, key, value):
         self[key] = value
 
+    def validate_fieldtype_change(self):  # Property Setter: a DocType property, no field type to compare
+        pass
+
     def update(self, d):
         dict.update(self, d)
         return self
 
 
 class RecordSite:
-    def __init__(self, records=(), pp_fields=()):
+    def __init__(self, records=(), pp_fields=(), core_track_changes=0):
         self.records = {}
         self.writes = []
+        self.defaults = {}
+        self.core_track_changes = core_track_changes  # what the DocType JSON says (ERPNext 16.17.0: not set)
         self.pp_fields = set(pp_fields)
         for r in records:
             r = json.loads(json.dumps(r))
@@ -96,10 +101,12 @@ class RecordSite:
             return doc["workflow_action_name"]
         if dt == "Custom Field":
             return f"{doc['dt']}-{doc['fieldname']}"
+        if dt == "Property Setter":  # PropertySetter.autoname
+            return f"{doc['doc_type']}-{doc.get('field_name') or doc.get('row_name') or 'main'}-{doc['property']}"
         raise AssertionError(dt)
 
     def put(self, doc, how):
-        data = {k: v for k, v in doc.items() if not k.startswith("_")}
+        data = {k: v for k, v in doc.items() if not k.startswith("_") and k != "flags"}
         data["name"] = self.key_name(data)
         if data["doctype"] == "Workflow" and data.get("is_active"):
             # Frappe's Workflow.set_active: other workflows OF THE SAME DocType are switched off
@@ -137,7 +144,12 @@ class RecordSite:
         else:
             doc = Rec(json.loads(json.dumps(self.records[(args[0], args[1])])))
         doc["_site"] = self
+        doc["flags"] = frappe._dict()
         return doc
+
+    def delete_doc(self, dt, name, **k):
+        del self.records[(dt, name)]
+        self.writes.append(("delete", dt, name))
 
     def get_all(self, dt, filters=None, pluck=None, fields=None, **k):
         rows = [
@@ -148,16 +160,29 @@ class RecordSite:
         return [r[pluck] for r in rows] if pluck else rows
 
     def meta(self, dt):
+        """Frappe's meta: the DocType's own track_changes, overridden by a Property Setter of it."""
         site = self
-        return frappe._dict(get_field=lambda f: f in site.pp_fields)
+        track = self.core_track_changes
+        setter = self.find(
+            "Property Setter", {"doc_type": dt, "doctype_or_field": "DocType", "property": "track_changes"}
+        )
+        if setter:
+            track = int(setter["value"])
+        return frappe._dict(get_field=lambda f: f in site.pp_fields, track_changes=track)
 
     def patch(self):
         db = mock.MagicMock()
         db.exists.side_effect = self.exists
         db.get_value.side_effect = self.get_value
         db.has_column.return_value = False
+        db.get_default.side_effect = lambda key: self.defaults.get(key)
+        db.set_default.side_effect = lambda key, value: self.defaults.__setitem__(key, value)
         return [
             mock.patch.object(frappe, "db", db),
+            mock.patch.object(frappe, "delete_doc", side_effect=self.delete_doc),
+            mock.patch(
+                "frappe.defaults.clear_default", side_effect=lambda key=None, parent=None: self.defaults.pop(key, None)
+            ),
             mock.patch.object(frappe, "get_doc", side_effect=self.get_doc),
             mock.patch.object(frappe, "get_all", side_effect=self.get_all),
             mock.patch.object(frappe, "get_meta", side_effect=self.meta),
@@ -275,6 +300,79 @@ class TestTheAsserter(unittest.TestCase):
         self.assertEqual(
             W.CONFIRMER_RIGHTS, (("Manufacturing Manager", ("read", "write")), ("Quality Manager", ("read", "write")))
         )
+
+
+TRACK = {"doc_type": "Production Plan", "doctype_or_field": "DocType", "property": "track_changes"}
+
+
+class TestTrackChanges(unittest.TestCase):
+    """C2 reads Version rows: `enable` turns Track Changes on with a Property Setter, Frappe's own
+    `make_property_setter` (its record insert answered by the in-memory site), and `disable` takes exactly it back."""
+
+    def setter(self, site):
+        return site.find("Property Setter", TRACK)
+
+    def test_enable_turns_it_on_and_disable_restores_off(self):
+        with (
+            RecordSite([WO_WORKFLOW]) as site,
+            mock.patch.object(W.perm_rows, "grant"),
+            mock.patch.object(W.perm_rows, "revoke"),
+        ):
+            self.assertFalse(W.track_changes_on())
+            out = W.enable()
+            ps = self.setter(site)
+            self.assertEqual(
+                (ps["value"], ps["property_type"], ps["name"]), ("1", "Check", "Production Plan-main-track_changes")
+            )
+            self.assertEqual(site.defaults[W.TRACK_KEY], ps["name"])
+            self.assertTrue(out["track_changes"] and W.track_changes_on())
+            out = W.disable()
+            self.assertIsNone(self.setter(site))
+            self.assertNotIn(W.TRACK_KEY, site.defaults)
+            self.assertFalse(out["track_changes"])
+
+    def test_idempotent(self):
+        with RecordSite([WO_WORKFLOW]) as site, mock.patch.object(W.perm_rows, "grant"):
+            W.enable()
+            W.enable()
+            self.assertEqual(len([w for w in site.writes if w[1] == "Property Setter"]), 1)
+            W.turn_on_track_changes()
+            self.assertEqual(len([w for w in site.writes if w[1] == "Property Setter"]), 1)
+
+    def test_a_sites_own_setter_is_left_and_not_recorded(self):
+        for value in ("1", "0"):
+            own = dict(
+                TRACK,
+                doctype="Property Setter",
+                name="Production Plan-main-track_changes",
+                value=value,
+                property_type="Check",
+            )
+            with (
+                self.subTest(value=value),
+                RecordSite([WO_WORKFLOW, own]) as site,
+                mock.patch.object(W.perm_rows, "grant"),
+                mock.patch.object(W.perm_rows, "revoke"),
+            ):
+                W.enable()
+                self.assertEqual(self.setter(site), own)
+                self.assertNotIn(W.TRACK_KEY, site.defaults)
+                W.disable()
+                self.assertEqual(self.setter(site), own)
+                self.assertFalse([w for w in site.writes if w[1] == "Property Setter"])
+
+    def test_core_on_is_left_and_not_recorded(self):
+        with (
+            RecordSite([WO_WORKFLOW], core_track_changes=1) as site,
+            mock.patch.object(W.perm_rows, "grant"),
+            mock.patch.object(W.perm_rows, "revoke"),
+        ):
+            W.enable()
+            self.assertIsNone(self.setter(site))
+            self.assertNotIn(W.TRACK_KEY, site.defaults)
+            self.assertTrue(W.track_changes_on())
+            W.disable()
+            self.assertTrue(W.track_changes_on())
 
 
 class TestTheSpecPassesFrappesOwnWorkflowController(unittest.TestCase):
