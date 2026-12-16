@@ -286,7 +286,12 @@ def assert_workflow():
 # ---------------------------------------------------------------------------------------------------------------
 
 MAPPING = ((0, DRAFT, DRAFT_STATES), (1, SUBMITTED, (SUBMITTED,)), (2, CANCELLED, (CANCELLED,)))
-WHERE = "where `docstatus` = %s and ifnull(`workflow_state`, '') not in ({})"
+WHERE = "where `docstatus` = %(docstatus)s and ifnull(`workflow_state`, '') not in %(keep)s"
+COUNT_SQL = "select count(*) from `tabProduction Plan` " + WHERE
+MAP_SQL = "update `tabProduction Plan` set `workflow_state` = %(state)s " + WHERE
+STATUS_SQL = (
+    "select docstatus, ifnull(`workflow_state`, ''), count(*) from `tabProduction Plan` group by 1, 2 order by 1, 2"
+)
 
 
 def map_existing_plans():
@@ -297,10 +302,10 @@ def map_existing_plans():
         return {}
     out = {}
     for docstatus, state, keep in MAPPING:
-        where = WHERE.format(", ".join(["%s"] * len(keep)))
-        out[state] = frappe.db.sql(f"select count(*) from `tabProduction Plan` {where}", (docstatus, *keep))[0][0]
+        values = {"docstatus": docstatus, "keep": keep, "state": state}
+        out[state] = frappe.db.sql(COUNT_SQL, values)[0][0]
         if out[state]:
-            frappe.db.sql(f"update `tabProduction Plan` set `workflow_state` = %s {where}", (state, docstatus, *keep))
+            frappe.db.sql(MAP_SQL, values)
     return out
 
 
@@ -377,9 +382,7 @@ def status():
         ),
     }
     if frappe.db.has_column(DOCTYPE, STATE_FIELD):
-        out["plans"] = frappe.db.sql(
-            f"select docstatus, ifnull(`{STATE_FIELD}`, ''), count(*) from `tabProduction Plan` group by 1, 2 order by 1, 2"
-        )
+        out["plans"] = frappe.db.sql(STATUS_SQL)
     for key, value in out.items():
         say(f"{key}: {value}")
     return out

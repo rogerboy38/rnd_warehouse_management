@@ -311,6 +311,18 @@ class SqlitePlans:
         self.con.executemany("insert into `tabProduction Plan` values (?, ?, ?, ?)", rows)
 
     def sql(self, query, values=()):
+        if isinstance(values, dict):  # pymysql's named style; a tuple value becomes `(v1, v2, ...)`
+            args = []
+
+            def put(m):
+                v = values[m.group(1)]
+                if isinstance(v, (tuple, list)):
+                    args.extend(v)
+                    return "(" + ", ".join("?" * len(v)) + ")"
+                args.append(v)
+                return "?"
+
+            return self.con.execute(re.sub(r"%\((\w+)\)s", put, query), args).fetchall()
         if isinstance(values, str):
             values = (values,)
         return self.con.execute(query.replace("%s", "?"), tuple(values)).fetchall()
