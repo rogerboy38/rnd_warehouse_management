@@ -185,15 +185,11 @@ class TestAnEditCostsTheConfirmations(unittest.TestCase):
             name = at(s, W.AWAIT_PRODUCTION)
             s.as_user("u-prod")
             with mock.patch.object(frappe, "msgprint", Said()) as said:
-                # the Production confirmation by REST, a watched switch changed in the same save
-                rest_put(name, {"workflow_state": W.AWAIT_QUALITY, W.CONFIRMER_FIELD: "u-prod", "reserve_stock": 1})
-            self.assertEqual(
-                (s.row(name)["workflow_state"], s.row(name)[W.CONFIRMER_FIELD]), (W.AWAIT_QUALITY, "u-prod")
-            )
-            self.assertEqual(said.calls, [])
-            with mock.patch.object(frappe, "msgprint", Said()):
+                # the Production confirmation by REST, no edit
+                rest_put(name, {"workflow_state": W.AWAIT_QUALITY, W.CONFIRMER_FIELD: "u-prod"})
                 s.act("u-qual", name, W.CONFIRM_QUALITY)  # apply_workflow: a transition, no reset
             self.assertEqual(s.row(name)["workflow_state"], W.CONFIRMED)
+            self.assertEqual(said.calls, [])
 
     def test_no_reset_in_draft_after_submit_or_with_the_switch_off(self):
         with Site() as s:
@@ -235,6 +231,106 @@ class TestAnEditCostsTheConfirmations(unittest.TestCase):
         self.assertEqual(kw["title"], f"[es]{W.WORKFLOW} / {W.WORKFLOW}")
         rows = open(os.path.join(os.path.dirname(HERE), "rnd_warehouse_management", "translations", "es.csv")).read()
         self.assertIn('"' + W.RESET_TEXT + '",', rows)
+
+
+class TestNoEditInTheSaveThatMovesItOn(unittest.TestCase):  # SF1 (the second read's Z1, Z2)
+    def test_z1_submit_with_an_unconfirmed_edit_is_refused(self):
+        with Site() as s:
+            name = at(s, W.CONFIRMED)
+            s.as_user("u-planner")
+            with self.assertRaises(fw.WorkflowPermissionError) as caught:
+                rest_put(name, {"docstatus": 1, "workflow_state": W.SUBMITTED, "reserve_stock": 1})
+            self.assertIn("cannot change in the same save that changes its state from Confirmed", str(caught.exception))
+            row = s.row(name)
+            self.assertEqual((row["docstatus"], row["workflow_state"], row["reserve_stock"]), (0, W.CONFIRMED, 0))
+
+    def test_z2_quality_cannot_confirm_her_own_edit(self):
+        with Site() as s:
+            name = at(s, W.AWAIT_QUALITY)
+            s.as_user("u-qual")
+            with self.assertRaises(fw.WorkflowPermissionError):
+                rest_put(name, {"workflow_state": W.CONFIRMED, "for_warehouse": "Almacen 9999 - X"})
+            self.assertEqual((s.row(name)["workflow_state"], s.row(name)["for_warehouse"]), (W.AWAIT_QUALITY, None))
+
+    def test_every_forward_move_with_an_edit_is_refused_by_every_saving_route(self):
+        moves = (
+            (W.AWAIT_PRODUCTION, "u-prod", {"workflow_state": W.AWAIT_QUALITY, W.CONFIRMER_FIELD: "u-prod"}),
+            (W.AWAIT_QUALITY, "u-qual", {"workflow_state": W.CONFIRMED}),
+            (W.CONFIRMED, "u-planner", {"workflow_state": W.SUBMITTED, "docstatus": 1}),
+            # the owner's ruling covers a send-back too: two separate saves
+            (W.AWAIT_QUALITY, "u-qual", {"workflow_state": W.DRAFT, W.CONFIRMER_FIELD: None}),
+            (W.CONFIRMED, "u-prod", {"workflow_state": W.DRAFT, W.CONFIRMER_FIELD: None}),
+        )
+        for state, user, move in moves:
+            for route in ("rest", "form", "ignore_validate", "row"):
+                with self.subTest(state=state, route=route), Site() as s:
+                    name = at(s, state)
+                    s.as_user(user)
+                    with self.assertRaises(fw.WorkflowPermissionError):
+                        if route == "rest":
+                            rest_put(name, dict(move, combine_items=1))
+                        elif route == "form":
+                            action = "Submit" if move.get("docstatus") else "Save"
+                            form_save.savedocs(
+                                json.dumps(dict(s.row(name), doctype=W.DOCTYPE, combine_items=1, **move)), action
+                            )
+                        else:
+                            doc = frappe.get_doc(W.DOCTYPE, name)
+                            doc.update(move)
+                            if route == "row":
+                                doc.po_items[0].planned_qty = "77"
+                            else:
+                                doc.combine_items = 1
+                                doc.flags.ignore_validate = True
+                            doc.submit() if move.get("docstatus") else doc.save()
+                    self.assertEqual(s.row(name)["workflow_state"], state)
+
+    def test_a_send_back_without_an_edit_passes_and_the_edit_after_it_is_a_plain_draft_edit(self):
+        with Site() as s:
+            name = at(s, W.CONFIRMED)
+            s.as_user("u-qual")
+            rest_put(name, {"workflow_state": W.DRAFT, W.CONFIRMER_FIELD: None})
+            s.as_user("u-planner")
+            with mock.patch.object(frappe, "msgprint", Said()) as said:
+                rest_put(name, {"reserve_stock": 1})
+            self.assertEqual((s.row(name)["workflow_state"], s.row(name)["reserve_stock"]), (W.DRAFT, 1))
+            self.assertEqual(said.calls, [])
+
+    def test_the_same_moves_without_an_edit_pass_and_the_action_button_is_unaffected(self):
+        with Site() as s:
+            name = at(s, W.AWAIT_PRODUCTION)
+            s.as_user("u-prod")
+            rest_put(name, {"workflow_state": W.AWAIT_QUALITY, W.CONFIRMER_FIELD: "u-prod"})
+            # the workflow button: apply_workflow reloads the plan from the database, client edits never reach it
+            doc = frappe.get_doc(W.DOCTYPE, name)
+            doc.combine_items = 1
+            s.as_user("u-qual")
+            fw.apply_workflow(doc, W.CONFIRM_QUALITY)
+            self.assertEqual((s.row(name)["workflow_state"], s.row(name)["combine_items"]), (W.CONFIRMED, 0))
+            s.act("u-planner", name, W.SUBMIT)
+            self.assertEqual(s.row(name)["workflow_state"], W.SUBMITTED)
+
+    def test_the_message_is_in_spanish_and_english(self):
+        calls = []
+
+        def tr(text, *a, **k):
+            calls.append((text, k.get("lang")))
+            return f"[es]{text}" if k.get("lang") == "es" else text
+
+        with Site() as s:
+            name = at(s, W.AWAIT_QUALITY)
+            s.as_user("u-qual")
+            with mock.patch.object(W, "_", side_effect=tr), self.assertRaises(fw.WorkflowPermissionError) as caught:
+                rest_put(name, {"workflow_state": W.CONFIRMED, "reserve_stock": 1})
+        self.assertIn((W.EDIT_WITH_ACTION_TEXT, "es"), calls)
+        self.assertIn(
+            f"[es]{W.EDIT_WITH_ACTION_TEXT}".format(name, "[es]Reserve Stock", "[es]Awaiting Quality")
+            + " / "
+            + W.EDIT_WITH_ACTION_TEXT.format(name, "Reserve Stock", "Awaiting Quality"),
+            str(caught.exception),
+        )
+        rows = open(os.path.join(os.path.dirname(HERE), "rnd_warehouse_management", "translations", "es.csv")).read()
+        self.assertIn('"' + W.EDIT_WITH_ACTION_TEXT + '",', rows)
 
 
 class TestTheResetTidiesUp(unittest.TestCase):

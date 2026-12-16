@@ -592,6 +592,19 @@ def before_validate(doc, method=None):
     stored = before.get(STATE_FIELD) if before else None
     new = doc.get(STATE_FIELD)
     user = frappe.session.user
+    # SF1 (owner's ruling "Refuse it"): from a waiting state, a save that both changes the state and changes watched
+    # fields is refused, send-back included: a transition and a watched edit are two separate saves (else the edit
+    # would pass the confirmations unconfirmed, and C2 cannot see it, both being in one Version row).
+    if before and stored in WAITING and new != stored:
+        changed = watched_changes(before, doc)
+        if changed:
+            english = ", ".join(WATCHED_TABLES.get(f) or WATCHED_FIELDS[f] for f in changed)
+            spanish = ", ".join(_(WATCHED_TABLES.get(f) or WATCHED_FIELDS[f], lang="es") for f in changed)
+            _refuse(
+                _(EDIT_WITH_ACTION_TEXT, lang="es").format(doc.name, spanish, _(stored, lang="es"))
+                + " / "
+                + EDIT_WITH_ACTION_TEXT.format(doc.name, english, stored)
+            )
     if getattr(doc, "_action", None) == "submit":
         if stored != CONFIRMED or new != SUBMITTED:
             _refuse(
@@ -664,6 +677,10 @@ def close_open_actions(doc, state):
     return closed
 
 
+EDIT_WITH_ACTION_TEXT = (
+    "Production Plan {0}: {1} cannot change in the same save that changes its state from {2}. Save the change on its "
+    "own first, then take the workflow action."
+)
 RESET_TEXT = (
     "Production Plan {0} went back to Draft: {1} changed after a confirmation. Production and Quality must confirm "
     "it again."
