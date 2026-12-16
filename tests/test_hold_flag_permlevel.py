@@ -67,7 +67,11 @@ class TestShipping(unittest.TestCase):
 		parser.optionxform = str
 		parser.read(os.path.join(APP, "patches.txt"))
 		self.assertEqual(sorted(parser.sections()), ["post_model_sync", "pre_model_sync"])
-		self.assertEqual(list(parser["post_model_sync"]), ["rnd_warehouse_management.patches.v2_4.hold_flag_permlevel"])
+		# the Planeacion read rows of the plan audit come after the hold-flag patch (TASKS-528, owner's ruling point 1)
+		self.assertEqual(
+			list(parser["post_model_sync"]),
+			["rnd_warehouse_management.patches.v2_4.hold_flag_permlevel", "rnd_warehouse_management.patches.v2_4.planner_read_rights"],
+		)
 		pre = list(parser["pre_model_sync"])
 		# TASKS-482d ruling 2: the 482 patch that empties the retired code fields is the sixth line before the sync
 		self.assertEqual(len(pre), 6)

@@ -14,3 +14,5 @@ rnd_warehouse_management.patches.v2_4.empty_stored_code_fields
 [post_model_sync]
 # TASKS-350 decision 102: permission level 1 on Warehouse.custom_qc_hold
 rnd_warehouse_management.patches.v2_4.hold_flag_permlevel
+# Planeacion reads Sales Order and AMB Plan Work Order Defaults (added the framework's way; add-only)
+rnd_warehouse_management.patches.v2_4.planner_read_rights
