@@ -636,6 +636,34 @@ def watched_changes(before, doc):
     return [f for f in (*WATCHED_FIELDS, *WATCHED_TABLES) if f in hit]
 
 
+def close_open_actions(doc, state):
+    """The plan's Open Workflow Action rows of `state` (the waiting state it left by a reset) closed the way Frappe
+    closes one on a transition: `update_completed_workflow_actions_using_role` (status Completed, completed_by the
+    user, completed_by_role the row's permitted role). Frappe's own "*" on_update (`process_workflow_actions`) ran
+    before this hook, with the plan still in `state`, so it left them Open. Returns the rows closed."""
+    from frappe.workflow.doctype.workflow_action import workflow_action as wa
+
+    closed = []
+    for name in frappe.get_all(
+        "Workflow Action",
+        filters={
+            "reference_doctype": doc.doctype,
+            "reference_name": doc.name,
+            "workflow_state": state,
+            "status": "Open",
+        },
+        pluck="name",
+    ):
+        roles = frappe.get_all(
+            "Workflow Action Permitted Role", filters={"parent": name}, pluck="role", order_by="role asc", limit=1
+        )
+        wa.update_completed_workflow_actions_using_role(
+            None, [frappe._dict(name=name, role=roles[0] if roles else None)]
+        )
+        closed.append(name)
+    return closed
+
+
 RESET_TEXT = (
     "Production Plan {0} went back to Draft: {1} changed after a confirmation. Production and Quality must confirm "
     "it again."
@@ -659,6 +687,7 @@ def on_update(doc, method=None):
     if not changed:
         return
     doc.db_set({STATE_FIELD: DRAFT, CONFIRMER_FIELD: None}, update_modified=False)
+    close_open_actions(doc, stored)
     english = ", ".join(WATCHED_TABLES.get(f) or WATCHED_FIELDS[f] for f in changed)
     spanish = ", ".join(_(WATCHED_TABLES.get(f) or WATCHED_FIELDS[f], lang="es") for f in changed)
     frappe.msgprint(

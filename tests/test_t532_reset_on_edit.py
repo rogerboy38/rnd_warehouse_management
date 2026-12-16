@@ -237,6 +237,79 @@ class TestAnEditCostsTheConfirmations(unittest.TestCase):
         self.assertIn('"' + W.RESET_TEXT + '",', rows)
 
 
+class TestTheResetTidiesUp(unittest.TestCase):
+    def test_the_open_workflow_actions_of_the_old_state_are_closed_the_frappe_way(self):  # SF2
+        with Site() as s:
+            name = at(s, W.AWAIT_QUALITY)
+            s.actions = [
+                # what Frappe's process_workflow_actions left: Draft's action completed, Awaiting Quality's Open
+                dict(
+                    name="WA-1",
+                    reference_doctype=W.DOCTYPE,
+                    reference_name=name,
+                    workflow_state=W.DRAFT,
+                    status="Completed",
+                    roles={"Planeacion"},
+                ),
+                dict(
+                    name="WA-2",
+                    reference_doctype=W.DOCTYPE,
+                    reference_name=name,
+                    workflow_state=W.AWAIT_QUALITY,
+                    status="Open",
+                    roles={"Quality Engineer", "Manufacturing Manager"},
+                ),
+                dict(
+                    name="WA-3",
+                    reference_doctype=W.DOCTYPE,
+                    reference_name="PP-9999-OTHER",
+                    workflow_state=W.AWAIT_QUALITY,
+                    status="Open",
+                    roles={"Quality Engineer"},
+                ),
+            ]
+            s.as_user("u-planner")
+            with mock.patch.object(frappe, "msgprint", Said()):
+                by_rest(s, name)
+            got = {a["name"]: (a["status"], a.get("completed_by"), a.get("completed_by_role")) for a in s.actions}
+            self.assertEqual(
+                got,
+                {
+                    "WA-1": ("Completed", None, None),
+                    "WA-2": ("Completed", "u-planner", "Manufacturing Manager"),  # Frappe: the first permitted role
+                    "WA-3": ("Open", None, None),  # another plan's
+                },
+            )
+
+    def test_no_reset_no_action_closed(self):
+        with Site() as s:
+            name = at(s, W.AWAIT_QUALITY)
+            s.actions = [
+                dict(
+                    name="WA-2",
+                    reference_doctype=W.DOCTYPE,
+                    reference_name=name,
+                    workflow_state=W.AWAIT_QUALITY,
+                    status="Open",
+                    roles={"Quality Engineer"},
+                ),
+            ]
+            s.as_user("u-planner")
+            rest_put(name, {"status": "In Process"})
+            self.assertEqual(s.actions[0]["status"], "Open")
+
+    def test_the_reset_leaves_modified_as_the_save_set_it(self):  # Q05
+        with Site() as s:
+            name = at(s, W.CONFIRMED)
+            s.as_user("u-planner")
+            ticks = s.n
+            with mock.patch.object(frappe, "msgprint", Said()):
+                by_rest(s, name)  # one save: one db_update, one new `modified`
+            self.assertEqual(s.row(name)["workflow_state"], W.DRAFT)
+            self.assertEqual(s.n, ticks + 1)
+            self.assertEqual(s.row(name)["modified"], f"2026-12-16 10:00:{ticks + 1:02d}.000000")
+
+
 class TestWhatTheRecordsShowForAReset(unittest.TestCase):
     """The shape the agent reads: one Version row by the editor, no Workflow comment."""
 

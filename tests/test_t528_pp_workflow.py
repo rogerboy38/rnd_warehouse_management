@@ -251,6 +251,7 @@ class Site:
         self.events = []
         self.comments = []
         self.versions = []
+        self.actions = []  # Workflow Action rows: name, reference_doctype, reference_name, workflow_state, status, roles
         self.track_changes = track_changes
         self.n = 0
         self.active = active
@@ -353,6 +354,22 @@ class Site:
             return ROW_META
         return frappe._dict(name=doctype, show_title_field_in_link=0)  # Workflow State, User: as in their JSON
 
+    def get_all(self, doctype, filters=None, pluck=None, **k):
+        if doctype == "Workflow Action":
+            rows = [a for a in self.actions if all(a.get(f) == v for f, v in (filters or {}).items())]
+        elif doctype == "Workflow Action Permitted Role":
+            (action,) = [a for a in self.actions if a["name"] == filters["parent"]]
+            rows = [{"role": r} for r in sorted(action["roles"])][: k.get("limit") or None]
+        else:
+            raise AssertionError(f"unexpected get_all {doctype}")
+        return [r[pluck] for r in rows] if pluck else rows
+
+    def complete_action(self, user, workflow_action):
+        """Frappe's update_completed_workflow_actions_using_role, on the rows here (its body is one qb UPDATE)."""
+        (row,) = workflow_action
+        (action,) = [a for a in self.actions if a["name"] == row.name]
+        action.update(status="Completed", completed_by=user or frappe.session.user, completed_by_role=row.role)
+
     def rows(self):
         rows = standard_pp_rows()
         return rows + list(self.extra_rows)
@@ -396,6 +413,11 @@ class Site:
                 lambda version, **k: self.versions.append((version.ref_doctype, version.docname, version.get_data())),
             ),
             mock.patch.object(frappe, "get_meta", side_effect=self.get_meta),
+            mock.patch.object(frappe, "get_all", side_effect=self.get_all),
+            mock.patch(
+                "frappe.workflow.doctype.workflow_action.workflow_action.update_completed_workflow_actions_using_role",
+                side_effect=self.complete_action,
+            ),
             mock.patch.object(
                 frappe,
                 "get_roles",
