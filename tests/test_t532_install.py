@@ -91,6 +91,7 @@ class TestReEnableOverAnEarlierInstall(unittest.TestCase):
             perm_rows.grant(W.RIGHTS_KEY, "Production Plan", OLD_RIGHTS, **QUIET)  # what 63837e7's enable did
             standard_copy = sorted(r for r in site.rows("Production Plan") if r[0] == "Manufacturing User")
             mm_before = site.exact("Production Plan", "Manufacturing Manager")
+            mm_names = sorted(n for n, r in site.custom.items() if r["role"] == "Manufacturing Manager")
             perm_rows.take_back_roles(
                 W.RIGHTS_KEY, "Production Plan", keep={"Manufacturing Manager", "Quality Engineer"}, **QUIET
             )
@@ -98,6 +99,10 @@ class TestReEnableOverAnEarlierInstall(unittest.TestCase):
             self.assertEqual(site.exact("Production Plan", "Quality Manager"), [])
             self.assertEqual(site.exact("Production Plan", "Quality Engineer"), exactly(read=1, write=1))
             self.assertEqual(site.exact("Production Plan", "Manufacturing Manager"), mm_before)
+            # the very same row: not taken back and made again
+            self.assertEqual(
+                sorted(n for n, r in site.custom.items() if r["role"] == "Manufacturing Manager"), mm_names
+            )
             self.assertEqual(
                 sorted(r for r in site.rows("Production Plan") if r[0] == "Manufacturing User"), standard_copy
             )

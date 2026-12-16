@@ -106,7 +106,8 @@ ROUTES = {
 
 class TestAnEditCostsTheConfirmations(unittest.TestCase):
     def test_every_route_in_every_waiting_state_sends_the_plan_back_to_draft(self):
-        for state in W.WAITING:
+        self.assertEqual(W.WAITING, (W.AWAIT_PRODUCTION, W.AWAIT_QUALITY, W.CONFIRMED))
+        for state in ("Awaiting Production", "Awaiting Quality", "Confirmed"):  # spelled out, not read from W
             for label, route in ROUTES.items():
                 with self.subTest(state=state, route=label), Site() as s:
                     name = at(s, state)
@@ -171,7 +172,7 @@ class TestAnEditCostsTheConfirmations(unittest.TestCase):
             s.as_user("u-planner")
             said = Said()
             with mock.patch.object(frappe, "msgprint", said):
-                rest_put(name, {"status": "Draft"})  # not watched
+                rest_put(name, {"status": "In Process"})  # not watched, and a real change
                 form_save.savedocs(json.dumps(dict(s.row(name), doctype=W.DOCTYPE)), "Save")  # nothing changed
                 rest_put(name, {"reserve_stock": 0})  # watched, same value
             self.assertEqual(
