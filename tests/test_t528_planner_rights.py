@@ -31,6 +31,8 @@ PATCH = importlib.import_module("rnd_warehouse_management.patches.v2_4.planner_r
 ERP = "/home/frappe/frappe-bench/apps/erpnext/erpnext"
 SO_JSON = ERP + "/selling/doctype/sales_order/sales_order.json"
 PP_JSON = ERP + "/manufacturing/doctype/production_plan/production_plan.json"
+MR_JSON = ERP + "/stock/doctype/material_request/material_request.json"  # TASKS-532 ruling 74
+IG_JSON = ERP + "/setup/doctype/item_group/item_group.json"
 DEFAULTS_JSON = os.path.join(
     APP, "rnd_warehouse_management", "doctype", "amb_plan_work_order_defaults", "amb_plan_work_order_defaults.json"
 )
@@ -73,6 +75,7 @@ class PermSite:
         "Manufacturing Manager",
         "Manufacturing User",
         "Quality Manager",
+        "Quality Engineer",
     }
 
     def __init__(self, custom=None):
@@ -81,6 +84,9 @@ class PermSite:
             self.standard["Sales Order"] = json_rows(SO_JSON, "Sales Order")
         if os.path.exists(PP_JSON):
             self.standard["Production Plan"] = json_rows(PP_JSON, "Production Plan")
+        for doctype, path in (("Material Request", MR_JSON), ("Item Group", IG_JSON)):
+            if os.path.exists(path):
+                self.standard[doctype] = json_rows(path, doctype)
         self.standard["AMB Plan Work Order Defaults"] = json_rows(DEFAULTS_JSON, "AMB Plan Work Order Defaults")
         self.custom = {}
         self.n = 0
@@ -100,6 +106,8 @@ class PermSite:
         return row["name"]
 
     def match(self, r, filters):
+        if isinstance(filters, str):  # by name
+            return r.get("name") == filters
         for k, v in (filters or {}).items():
             if isinstance(v, list) and v[0] == "in":
                 if r.get(k) not in v[1]:

@@ -109,6 +109,39 @@ def grant(key, doctype, rows, say=print):
     return added
 
 
+def take_back_roles(key, doctype, keep, say=print):
+    """Take back, on `doctype`, what `grant` recorded under `key` for a role NOT in `keep` (a role that no longer
+    needs it): the rows it added for that role, the flags it added to that role's existing rows. The rest of the
+    record (the copy, the other roles) stays. Returns the number of rows removed."""
+    from frappe.core.doctype.custom_docperm.custom_docperm import update_custom_docperm
+
+    record = _load(key)
+    if not record or doctype not in record:
+        return 0
+    entry = record[doctype]
+    removed = 0
+    for name in list(entry.get("added", [])):
+        role = frappe.db.get_value("Custom DocPerm", name, "role")
+        if role is None:  # gone already
+            entry["added"].remove(name)
+        elif role not in keep:
+            frappe.delete_doc("Custom DocPerm", name, ignore_permissions=True, force=True)
+            entry["added"].remove(name)
+            removed += 1
+            say(f"{doctype}: row {name} of role {role} (recorded by an earlier grant) taken back")
+    raised = entry.get("raised") or {}
+    for name in list(raised):
+        role = frappe.db.get_value("Custom DocPerm", name, "role")
+        if role is not None and role not in keep:
+            update_custom_docperm(name, {f: 0 for f in raised[name]})
+            say(f"{doctype}: the right(s) added to row {name} of role {role} taken back: {', '.join(raised[name])}")
+        if role is None or role not in keep:
+            del raised[name]
+    frappe.db.set_default(key, json.dumps(record))
+    frappe.clear_cache(doctype=doctype)
+    return removed
+
+
 def _sig(row):
     return (row["role"], cint(row.get("permlevel")), cint(row.get("if_owner")), tuple(cint(row.get(f)) for f in FLAGS))
 

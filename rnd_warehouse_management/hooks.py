@@ -78,6 +78,7 @@ doc_events = {
         "before_validate": "rnd_warehouse_management.rnd_warehouse_management.pp_workflow.before_validate",
         "before_cancel": "rnd_warehouse_management.rnd_warehouse_management.pp_workflow.before_cancel",
         "on_discard": "rnd_warehouse_management.rnd_warehouse_management.pp_workflow.on_discard",
+        "on_update": "rnd_warehouse_management.rnd_warehouse_management.pp_workflow.on_update",
     },
     "Warehouse": {
         # TASKS-344 H-3: before_validate runs before Frappe honours ignore_validate; before_save does not

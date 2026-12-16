@@ -55,9 +55,10 @@ USERS = {
     "u-planner2": {"Planeacion", "Manufacturing User"},
     "u-prod": {"Manufacturing Manager"},
     "u-prod2": {"Manufacturing Manager"},
-    "u-qual": {"Quality Manager"},
-    "u-both": {"Manufacturing Manager", "Quality Manager"},
-    "u-all": {"Planeacion", "Manufacturing User", "Manufacturing Manager", "Quality Manager"},
+    "u-qual": {"Quality Engineer"},  # ruling 75
+    "u-qm": {"Quality Manager"},  # the Quality role up to 63837e7: confirms nothing now
+    "u-both": {"Manufacturing Manager", "Quality Engineer"},
+    "u-all": {"Planeacion", "Manufacturing User", "Manufacturing Manager", "Quality Engineer"},
     "u-mfg": {"Manufacturing User"},  # today's ordinary holder of the plan's submit right
     "u-none": set(),
 }
@@ -93,7 +94,39 @@ def workflow_from_spec():
     )
 
 
-DATA_FIELDS = ("name", "owner", "docstatus", "workflow_state", W.CONFIRMER_FIELD, "modified", "amended_from", "status")
+# the watched switches and one watched table (Assembly Items) are stored too, for ruling 73 (TASKS-532)
+LINK_SWITCHES = ("for_warehouse", "sub_assembly_warehouse")
+DATA_FIELDS = (
+    ("name", "owner", "docstatus", "workflow_state", W.CONFIRMER_FIELD, "modified", "amended_from", "status")
+    + tuple(W.WATCHED_FIELDS)
+    + ("po_items",)
+)
+ROW_META = frappe._dict(
+    name="Production Plan Item",
+    istable=1,
+    fields=[
+        frappe._dict(fieldname="item_code", fieldtype="Link", options="Item"),
+        frappe._dict(fieldname="planned_qty", fieldtype="Data"),
+    ],
+)
+ROW_META.get_field = lambda f: next((df for df in ROW_META.fields if df.fieldname == f), None)
+
+
+class ItemRow(Document):
+    """A row of Assembly Items (po_items) for Frappe's real get_diff."""
+
+    def __init__(self, data):
+        self.__dict__.update(
+            doctype=ROW_META.name,
+            flags=frappe._dict(),
+            meta=ROW_META,
+            _table_fieldnames={},
+            _non_computed_table_fieldnames={},
+        )
+        self.__dict__.update(data)
+
+    def as_dict(self, *a, **k):
+        return frappe._dict({k: self.__dict__.get(k) for k in ("name", "item_code", "planned_qty")})
 
 
 class Plan(Document):
@@ -111,6 +144,7 @@ class Plan(Document):
         for k, v in data.items():
             if k != "doctype":
                 self.__dict__[k] = v
+        self.__dict__["po_items"] = [r if isinstance(r, ItemRow) else ItemRow(r) for r in (data.get("po_items") or [])]
         self.__dict__.setdefault("docstatus", 0)
         self.__dict__["_original_modified"] = self.__dict__.get("modified")
 
@@ -175,6 +209,8 @@ class Plan(Document):
 
     def run_post_save_methods(self):
         self._site.events.append(("saved", self.name, self.get("_action")))
+        if self._action in ("save", "submit"):  # Frappe's run_post_save_methods: on_update first, then the Version
+            self.run_method("on_update")
         self.save_version()  # Frappe's own (document.py): returns at once while the meta's track_changes is off
 
     def _validate(self):
@@ -185,7 +221,8 @@ class Plan(Document):
         self._site.check(permtype)
 
     def load_from_db(self):
-        self.__dict__.update(self._site.store[self.name])
+        self.__dict__.update(copy.deepcopy(self._site.store[self.name]))
+        self.__dict__["po_items"] = [ItemRow(r) for r in self.__dict__.get("po_items") or []]
         self.__dict__["_original_modified"] = self.__dict__.get("modified")
         return self
 
@@ -240,7 +277,12 @@ class Site:
                 frappe._dict(fieldname="status", fieldtype="Select", options="Draft\nSubmitted\nCancelled"),
                 frappe._dict(fieldname="workflow_state", fieldtype="Link", options="Workflow State", hidden=1),
                 frappe._dict(fieldname=W.CONFIRMER_FIELD, fieldtype="Link", options="User", hidden=1),
-            ],
+            ]
+            + [
+                frappe._dict(fieldname=f, fieldtype="Link" if f in LINK_SWITCHES else "Check", options="Warehouse")
+                for f in W.WATCHED_FIELDS
+            ]
+            + [frappe._dict(fieldname="po_items", fieldtype="Table", options="Production Plan Item")],
         )
         self.meta.get_field = lambda f: next((df for df in self.meta.fields if df.fieldname == f), None)
         events = {ev: (p if isinstance(p, list) else [p]) for ev, p in hooks.doc_events.get(W.DOCTYPE, {}).items()}
@@ -260,12 +302,15 @@ class Site:
             modified=self.tick(),
             status={0: "Draft", 1: "Submitted", 2: "Cancelled"}[docstatus],
             **{W.CONFIRMER_FIELD: by},
-            **more,
+            **{f: (None if f in LINK_SWITCHES else 0) for f in W.WATCHED_FIELDS},
+            po_items=[{"name": "row-1", "item_code": "ITEM-9999-A", "planned_qty": "40"}],
         )
+        self.store[name].update(more)
         return name
 
     def write(self, doc):
         row = {k: doc.__dict__.get(k) for k in DATA_FIELDS}
+        row["po_items"] = [dict(r.as_dict()) for r in row["po_items"] or []]
         row["docstatus"] = int(doc.docstatus)
         row["modified"] = self.tick()
         self.store[doc.name] = row
@@ -304,6 +349,8 @@ class Site:
     def get_meta(self, doctype, cached=True):
         if doctype == W.DOCTYPE:
             return self.meta
+        if doctype == ROW_META.name:
+            return ROW_META
         return frappe._dict(name=doctype, show_title_field_in_link=0)  # Workflow State, User: as in their JSON
 
     def rows(self):
@@ -428,7 +475,7 @@ class TestTheRecord(unittest.TestCase):
         self.assertEqual(t[("Draft", "Request Confirmation")]["next_state"], "Awaiting Production")
         self.assertEqual(t[("Awaiting Production", "Confirm Production")]["allowed"], "Manufacturing Manager")
         self.assertEqual(t[("Awaiting Production", "Confirm Production")]["next_state"], "Awaiting Quality")
-        self.assertEqual(t[("Awaiting Quality", "Confirm Quality")]["allowed"], "Quality Manager")
+        self.assertEqual(t[("Awaiting Quality", "Confirm Quality")]["allowed"], "Quality Engineer")
         self.assertEqual(t[("Awaiting Quality", "Confirm Quality")]["next_state"], "Confirmed")
         self.assertEqual(t[("Confirmed", "Submit")]["next_state"], "Submitted")
         self.assertEqual(
@@ -457,7 +504,7 @@ class TestTheRecord(unittest.TestCase):
     def test_send_back_from_every_waiting_state_by_production_or_quality(self):
         back = {(r["state"], r["allowed"]) for r in W.spec_transitions() if r["action"] == "Send Back"}
         self.assertEqual(
-            back, {(s, role) for s in NON_FINAL[1:] for role in ("Manufacturing Manager", "Quality Manager")}
+            back, {(s, role) for s in NON_FINAL[1:] for role in ("Manufacturing Manager", "Quality Engineer")}
         )
         self.assertTrue(all(r["next_state"] == "Draft" for r in W.spec_transitions() if r["action"] == "Send Back"))
 
@@ -950,6 +997,7 @@ class TestAfterSubmitNothingChanges(unittest.TestCase):
                 "before_validate": [HOOK_PATH + "before_validate"],
                 "before_cancel": [HOOK_PATH + "before_cancel"],
                 "on_discard": [HOOK_PATH + "on_discard"],
+                "on_update": [HOOK_PATH + "on_update"],  # TASKS-532 ruling 73
             },
         )
 
@@ -1041,7 +1089,7 @@ class TestSwitchOffIsToday(unittest.TestCase):
             plan.__dict__["_action"] = "submit"
             before = dict(plan.__dict__)
             db = frappe.db
-            for hook in (W.before_insert, W.before_validate, W.before_cancel, W.on_discard):
+            for hook in (W.before_insert, W.before_validate, W.before_cancel, W.on_discard, W.on_update):
                 hook(plan)
             self.assertEqual(dict(plan.__dict__), before)
             self.assertEqual(db.method_calls, [])

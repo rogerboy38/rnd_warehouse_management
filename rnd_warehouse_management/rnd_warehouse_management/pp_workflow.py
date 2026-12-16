@@ -3,9 +3,9 @@ and only then the Planner submits.
 
     Draft --Request Confirmation (Planeacion)--> Awaiting Production
     Awaiting Production --Confirm Production (Manufacturing Manager, never the plan's creator)--> Awaiting Quality
-    Awaiting Quality --Confirm Quality (Quality Manager, never the creator, never the Production confirmer)--> Confirmed
+    Awaiting Quality --Confirm Quality (Quality Engineer, never the creator, never the Production confirmer)--> Confirmed
     Confirmed --Submit (Planeacion)--> Submitted
-    Awaiting Production / Awaiting Quality / Confirmed --Send Back (Manufacturing Manager or Quality Manager)--> Draft
+    Awaiting Production / Awaiting Quality / Confirmed --Send Back (Manufacturing Manager or Quality Engineer)--> Draft
     Cancelled: set when a submitted plan is cancelled the standard way (no transition, so the Cancel button and its
     rights stay as they are without the workflow).
 
@@ -37,6 +37,19 @@ Draft empties it, and the Quality transition has the condition `doc.amb_producti
 frappe.session.user`. A condition can be bypassed by writing the field, so `before_validate` also lets the field
 change only with those two transitions, and refuses the Quality confirmation of the Production confirmer and every
 confirmation by the creator (also for Administrator, whom `has_approval_access` lets through).
+
+AN EDIT COSTS THE CONFIRMATIONS (ruling 73): while the plan is Awaiting Production, Awaiting Quality or Confirmed, a
+save that is not itself a workflow transition and changes a WATCHED table or switch (WATCHED_TABLES, WATCHED_FIELDS:
+exactly what the plan audit's C2 watches) sends the plan back to Draft and empties the confirmer, by whatever route
+(form, REST, `frappe.client.set_value` / `save`, Data Import, the list's bulk edit, a server save, `ignore_validate`).
+It runs in `on_update`: after Frappe's `validate_workflow` (which would ask the editor for a Send Back transition)
+and before `save_version`, so the save's one Version row shows the edit, workflow_state X -> Draft and the
+confirmer emptied, by the editor. The user is told in the same response, in Spanish and English.
+
+QUALITY ENGINEER (ruling 75) gives the Quality confirmation and its send-back. The role is not shipped by any app:
+Frappe makes it when a DocType naming it in its permissions is synced (amb_w_spc's SPC Process Capability does).
+`enable` refuses, changing nothing, on a site where it does not exist; over an earlier install (Quality Manager), it
+takes back the Quality Manager rows the earlier `enable` recorded and grants Quality Engineer.
 """
 
 import frappe
@@ -69,7 +82,8 @@ ACTIONS = (REQUEST, CONFIRM_PRODUCTION, CONFIRM_QUALITY, SEND_BACK, SUBMIT)
 
 PLANNER = "Planeacion"  # ships with this app
 PRODUCTION = "Manufacturing Manager"  # ERPNext
-QUALITY = "Quality Manager"  # ERPNext
+QUALITY = "Quality Engineer"  # ruling 75; a site role (no app ships the record)
+OLD_QUALITY = "Quality Manager"  # the Quality role up to 63837e7, whose recorded rows `enable` takes back
 EDITORS = (PLANNER, "Manufacturing User")  # who edits the plan today (the standard rights) and the planner
 
 # state -> (docstatus, the Workflow State master's style when this module has to create it)
@@ -101,6 +115,31 @@ CONFIRMER_RIGHTS = ((PRODUCTION, ("read", "write")), (QUALITY, ("read", "write")
 # changed after a confirmation. Turned on by `enable` with a Property Setter, only when it is off and the site has no
 # setter of its own for it; the setter made is recorded here and `disable` removes exactly it.
 TRACK_KEY = "rnd_pp_track_changes_setter"
+
+# Ruling 73: what a save may not change after a confirmation without sending the plan back to Draft. EXACTLY the set
+# the plan audit's C2 watches (raven_ai_agent branch0_audit.py C2_TABLES / C2_SWITCHES at 0b4e591), fieldname ->
+# the label C2 prints. Public: the agent imports these when this app is installed and keeps a copy with a drift test.
+WATCHED_TABLES = {
+    "po_items": "Assembly Items",
+    "sub_assembly_items": "Sub Assembly Items",
+    "mr_items": "Raw Materials",
+    "sales_orders": "Sales Orders",
+    "material_requests": "Material Requests",
+}
+WATCHED_FIELDS = {
+    "ignore_existing_ordered_qty": "Consider Projected Qty in Calculation (RM)",
+    "skip_available_sub_assembly_item": "Consider Projected Qty in Calculation",
+    "consider_minimum_order_qty": "Consider Minimum Order Qty",
+    "include_safety_stock": "Include Safety Stock",
+    "reserve_stock": "Reserve Stock",
+    "for_warehouse": "For Warehouse",
+    "include_non_stock_items": "Include Non Stock Items",
+    "include_subcontracted_items": "Include Subcontracted Items",
+    "combine_items": "Consolidate Sales Order Items",
+    "combine_sub_items": "Consolidate Sub Assembly Items",
+    "sub_assembly_warehouse": "Sub Assembly Warehouse",
+}
+WAITING = (AWAIT_PRODUCTION, AWAIT_QUALITY, CONFIRMED)
 TRACK_FILTERS = {"doc_type": DOCTYPE, "doctype_or_field": "DocType", "property": "track_changes"}
 
 
@@ -418,11 +457,20 @@ def enable():
             f"another workflow is active on {DOCTYPE} ({', '.join(other)}): nothing done; this module never replaces it"
         )
         return status()
+    missing = [role for role in (PLANNER, PRODUCTION, QUALITY) if not frappe.db.exists("Role", role)]
+    if missing:
+        say(
+            f"the role(s) {', '.join(missing)} do not exist on this site: nothing done (the workflow needs them; "
+            f"{QUALITY} is made by Frappe when a DocType naming it is synced, or by hand as a Role)"
+        )
+        return status()
     # counted before the Workflow record is made or switched on: Frappe's Workflow.on_update maps the EMPTY states by
     # docstatus with its own UPDATE (update_default_workflow_status), before this module's own pass runs
     before = plan_states()
     if not assert_workflow():
         return status()
+    # over an earlier install: the rows it recorded for a role that no longer confirms (Quality Manager) go back
+    perm_rows.take_back_roles(RIGHTS_KEY, DOCTYPE, keep={role for role, _r in CONFIRMER_RIGHTS}, say=say)
     perm_rows.grant(RIGHTS_KEY, DOCTYPE, CONFIRMER_RIGHTS, say=say)
     turn_on_track_changes()
     doc = frappe.get_doc("Workflow", WORKFLOW)
@@ -497,7 +545,11 @@ def status():
         else "DocPerm (standard)",
         "rights": frappe.get_all(
             "Custom DocPerm",
-            filters={"parent": DOCTYPE, "role": ["in", [PLANNER, PRODUCTION, QUALITY, *EDITORS]], "permlevel": 0},
+            filters={
+                "parent": DOCTYPE,
+                "role": ["in", [PLANNER, PRODUCTION, QUALITY, OLD_QUALITY, *EDITORS]],
+                "permlevel": 0,
+            },
             fields=["role", "read", "write", "create", "submit", "cancel"],
         ),
     }
@@ -569,6 +621,51 @@ def before_validate(doc, method=None):
                 "from another user."
             ).format(doc.name)
         )
+
+
+def watched_changes(before, doc):
+    """The watched fieldnames a save changes, in WATCHED order: Frappe's own `get_diff` (the one `save_version` uses
+    to write the Version row C2 reads), restricted to WATCHED_FIELDS ("changed") and WATCHED_TABLES (rows added,
+    removed or changed)."""
+    from frappe.core.doctype.version.version import get_diff
+
+    diff = get_diff(before, doc) or {}
+    hit = {c[0] for c in diff.get("changed") or [] if c and c[0] in WATCHED_FIELDS}
+    for key in ("added", "removed", "row_changed"):
+        hit |= {c[0] for c in diff.get(key) or [] if c and c[0] in WATCHED_TABLES}
+    return [f for f in (*WATCHED_FIELDS, *WATCHED_TABLES) if f in hit]
+
+
+RESET_TEXT = (
+    "Production Plan {0} went back to Draft: {1} changed after a confirmation. Production and Quality must confirm "
+    "it again."
+)
+
+
+def on_update(doc, method=None):
+    """Ruling 73. A save (not a workflow transition) that changes a watched table or switch while the plan is Awaiting
+    Production, Awaiting Quality or Confirmed sends it back to Draft and empties the confirmer. Here, after Frappe's
+    `validate_workflow` and before `save_version`: written with `db_set` (no new `modified`, this save already set
+    it), so the save's Version row carries the edit together with workflow_state X -> Draft and the confirmer."""
+    if not is_on():
+        return
+    before = doc.get_doc_before_save()
+    if not before:
+        return
+    stored = before.get(STATE_FIELD)
+    if stored not in WAITING or doc.get(STATE_FIELD) != stored:
+        return  # not waiting, or the save is a workflow transition
+    changed = watched_changes(before, doc)
+    if not changed:
+        return
+    doc.db_set({STATE_FIELD: DRAFT, CONFIRMER_FIELD: None}, update_modified=False)
+    english = ", ".join(WATCHED_TABLES.get(f) or WATCHED_FIELDS[f] for f in changed)
+    spanish = ", ".join(_(WATCHED_TABLES.get(f) or WATCHED_FIELDS[f], lang="es") for f in changed)
+    frappe.msgprint(
+        _(RESET_TEXT, lang="es").format(doc.name, spanish) + "<br>" + RESET_TEXT.format(doc.name, english),
+        title=_(WORKFLOW, lang="es") + " / " + WORKFLOW,
+        indicator="orange",
+    )
 
 
 def before_cancel(doc, method=None):

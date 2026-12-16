@@ -125,9 +125,13 @@ class RecordSite:
         return None
 
     # --- frappe's calls
+    ROLES = {"Planeacion", "Manufacturing Manager", "Quality Engineer", "Quality Manager", "Manufacturing User"}
+
     def exists(self, dt, name=None):
         if dt == "DocType":
             return True
+        if dt == "Role":
+            return name in self.ROLES
         return bool(self.find(dt, name if name is not None else {}))
 
     def get_value(self, dt, filters, fields=None, as_dict=False):
@@ -331,7 +335,7 @@ class TestTheAsserter(unittest.TestCase):
 
     def test_the_rights_it_grants_are_read_and_write_for_the_two_confirming_roles_only(self):
         self.assertEqual(
-            W.CONFIRMER_RIGHTS, (("Manufacturing Manager", ("read", "write")), ("Quality Manager", ("read", "write")))
+            W.CONFIRMER_RIGHTS, (("Manufacturing Manager", ("read", "write")), ("Quality Engineer", ("read", "write")))
         )
 
 
@@ -650,13 +654,13 @@ class TestTheConfirmersRowsOnTheProductionPlan(unittest.TestCase):
     def test_standard_rows_give_the_confirmers_nothing(self):
         with PermSite() as site:
             self.assertEqual(site.effective("Production Plan", "Manufacturing Manager"), set())
-            self.assertEqual(site.effective("Production Plan", "Quality Manager"), set())
+            self.assertEqual(site.effective("Production Plan", "Quality Engineer"), set())
 
     def test_grant_gives_read_and_write_only_and_keeps_the_manufacturing_user(self):
         with PermSite() as site:
             mu = site.effective("Production Plan", "Manufacturing User")
             perm_rows.grant(W.RIGHTS_KEY, "Production Plan", W.CONFIRMER_RIGHTS, **QUIET)
-            for role in ("Manufacturing Manager", "Quality Manager"):
+            for role in ("Manufacturing Manager", "Quality Engineer"):
                 self.assertEqual(site.effective("Production Plan", role), {"read", "write"})
             self.assertEqual(site.effective("Production Plan", "Manufacturing User"), mu)
             self.assertEqual(site.effective("Production Plan", "Planeacion"), set())
@@ -670,7 +674,7 @@ class TestTheConfirmersRowsOnTheProductionPlan(unittest.TestCase):
 
         with PermSite() as site:
             perm_rows.grant(W.RIGHTS_KEY, "Production Plan", W.CONFIRMER_RIGHTS, **QUIET)
-            for role in ("Manufacturing Manager", "Quality Manager"):
+            for role in ("Manufacturing Manager", "Quality Engineer"):
                 self.assertEqual(
                     site.exact("Production Plan", role),
                     [dict({f: 0 for f in FLAGS}, permlevel=0, if_owner=0, read=1, write=1)],
@@ -679,31 +683,31 @@ class TestTheConfirmersRowsOnTheProductionPlan(unittest.TestCase):
     def test_an_existing_confirmer_row_gets_only_what_it_lacks_and_revoke_takes_only_that_back(self):
         from test_t528_planner_rights import FLAGS
 
-        mine = dict(parent="Production Plan", role="Quality Manager", read=1, print=1)
+        mine = dict(parent="Production Plan", role="Quality Engineer", read=1, print=1)
         with PermSite([mine]) as site:
             perm_rows.grant(W.RIGHTS_KEY, "Production Plan", W.CONFIRMER_RIGHTS, **QUIET)
             self.assertEqual(
-                site.exact("Production Plan", "Quality Manager"),
+                site.exact("Production Plan", "Quality Engineer"),
                 [dict({f: 0 for f in FLAGS}, permlevel=0, if_owner=0, read=1, write=1, print=1)],
             )
             perm_rows.revoke(W.RIGHTS_KEY, **QUIET)
             self.assertEqual(
-                site.exact("Production Plan", "Quality Manager"),
+                site.exact("Production Plan", "Quality Engineer"),
                 [dict({f: 0 for f in FLAGS}, permlevel=0, if_owner=0, read=1, print=1)],
             )
 
     def test_write_lands_on_the_new_row_not_on_an_if_owner_row_of_the_same_role(self):
-        owner_row = dict(parent="Production Plan", role="Quality Manager", read=1, if_owner=1)
+        owner_row = dict(parent="Production Plan", role="Quality Engineer", read=1, if_owner=1)
         with PermSite([owner_row]) as site:
             perm_rows.grant(W.RIGHTS_KEY, "Production Plan", W.CONFIRMER_RIGHTS, **QUIET)
-            self.assertIn(("Quality Manager", 0, 1, ("read",)), site.rows("Production Plan"))
-            self.assertIn(("Quality Manager", 0, 0, ("read", "write")), site.rows("Production Plan"))
+            self.assertIn(("Quality Engineer", 0, 1, ("read",)), site.rows("Production Plan"))
+            self.assertIn(("Quality Engineer", 0, 0, ("read", "write")), site.rows("Production Plan"))
 
     def test_a_missing_role_gets_no_row(self):
         with PermSite() as site:
-            site.ROLES = PermSite.ROLES - {"Quality Manager"}
+            site.ROLES = PermSite.ROLES - {"Quality Engineer"}
             perm_rows.grant(W.RIGHTS_KEY, "Production Plan", W.CONFIRMER_RIGHTS, **QUIET)
-            self.assertNotIn("Quality Manager", {r[0] for r in site.rows("Production Plan")})
+            self.assertNotIn("Quality Engineer", {r[0] for r in site.rows("Production Plan")})
 
 
 # ---------------------------------------------------------------------------------------------------------------
