@@ -259,6 +259,14 @@ class TestTheResetTidiesUp(unittest.TestCase):
                     status="Open",
                     roles={"Quality Engineer", "Manufacturing Manager"},
                 ),
+                dict(  # an Open action of another state of this plan (Draft's): not the reset's to close
+                    name="WA-4",
+                    reference_doctype=W.DOCTYPE,
+                    reference_name=name,
+                    workflow_state=W.DRAFT,
+                    status="Open",
+                    roles={"Planeacion"},
+                ),
                 dict(
                     name="WA-3",
                     reference_doctype=W.DOCTYPE,
@@ -278,6 +286,7 @@ class TestTheResetTidiesUp(unittest.TestCase):
                     "WA-1": ("Completed", None, None),
                     "WA-2": ("Completed", "u-planner", "Manufacturing Manager"),  # Frappe: the first permitted role
                     "WA-3": ("Open", None, None),  # another plan's
+                    "WA-4": ("Open", None, None),
                 },
             )
 
