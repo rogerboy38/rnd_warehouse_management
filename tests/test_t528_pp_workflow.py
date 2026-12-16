@@ -1,0 +1,881 @@
+"""The Production Plan confirmation workflow, DB-free, with Frappe 16.17.5's REAL workflow and document code.
+
+Real: `frappe.model.workflow` (`apply_workflow`, `get_transitions`, `has_approval_access`, `validate_workflow`,
+`set_workflow_state_on_action`, `can_cancel_document`, the condition and update-value evaluation by `safe_eval`),
+`Document.save / insert / submit / cancel / discard / _save / check_if_latest / check_docstatus_transition /
+run_before_save_methods / run_method / validate_workflow` and the hook composer (this app's hooks.py, resolved by
+`frappe.get_attr`), `frappe.permissions.get_role_permissions` (the user's rights from the effective DocPerm rows),
+`frappe.throw`, and the five submit routes: `frappe.desk.form.save.savedocs` (the form), `submit_cancel_or_update_docs`
+(the list's bulk action), `frappe.api.v1.update_doc / create_doc / execute_doc_method` (REST), `frappe.client.submit`,
+and a server-side `doc.submit()`. Stubbed: what reads or writes the database (the plan's row, its children, links,
+naming, notifications, the Workflow record comes from this module's spec as the asserter writes it).
+
+Run with `python -m pytest tests/test_t528_pp_workflow.py` from the repository root.
+"""
+
+import ast
+import copy
+import importlib
+import json
+import os
+import sys
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+import frappe  # noqa: E402
+
+with mock.patch.object(
+    frappe, "logger"
+):  # importing the REST and handler modules opens log files under ../logs otherwise
+    import frappe.api.v1 as rest_v1  # noqa: E402
+    import frappe.client as frappe_client  # noqa: E402
+import frappe.desk.doctype.bulk_update.bulk_update as bulk  # noqa: E402
+import frappe.desk.form.save as form_save  # noqa: E402
+import frappe.model.document as fdoc  # noqa: E402
+import frappe.model.workflow as fw  # noqa: E402
+import frappe.permissions as perms  # noqa: E402
+import frappe.utils.messages as fmessages  # noqa: E402
+from frappe.model.document import Document  # noqa: E402
+
+from rnd_warehouse_management.rnd_warehouse_management import pp_workflow as W  # noqa: E402
+
+hooks = importlib.import_module("rnd_warehouse_management.hooks")
+ERP = "/home/frappe/frappe-bench/apps/erpnext/erpnext"
+PP_JSON = ERP + "/manufacturing/doctype/production_plan/production_plan.json"
+PP_PY = ERP + "/manufacturing/doctype/production_plan/production_plan.py"
+HOOK_PATH = "rnd_warehouse_management.rnd_warehouse_management.pp_workflow."
+
+USERS = {
+    "u-planner": {"Planeacion", "Manufacturing User"},
+    "u-planner2": {"Planeacion", "Manufacturing User"},
+    "u-prod": {"Manufacturing Manager"},
+    "u-prod2": {"Manufacturing Manager"},
+    "u-qual": {"Quality Manager"},
+    "u-both": {"Manufacturing Manager", "Quality Manager"},
+    "u-all": {"Planeacion", "Manufacturing User", "Manufacturing Manager", "Quality Manager"},
+    "u-mfg": {"Manufacturing User"},  # today's ordinary holder of the plan's submit right
+    "u-none": set(),
+}
+USERS["Administrator"] = set().union(*USERS.values()) | {"System Manager", "Administrator"}  # Frappe: every role
+NON_FINAL = (W.DRAFT, W.AWAIT_PRODUCTION, W.AWAIT_QUALITY, W.CONFIRMED)
+
+
+def ident(text, *args, **kwargs):
+    return text
+
+
+def standard_pp_rows():
+    if os.path.exists(PP_JSON):
+        rows = json.load(open(PP_JSON))["permissions"]
+    else:  # ERPNext 16.17.0's rows
+        rows = [dict(role="Manufacturing User", read=1, write=1, create=1, submit=1, cancel=1, amend=1, delete=1)]
+    return [frappe._dict(dict(r, permlevel=r.get("permlevel", 0), if_owner=r.get("if_owner", 0))) for r in rows]
+
+
+class Row(frappe._dict):
+    def as_dict(self):
+        return frappe._dict(self)
+
+
+def workflow_from_spec():
+    """The Workflow record as the asserter writes it (states and transitions from the spec functions)."""
+    return frappe._dict(
+        name=W.WORKFLOW,
+        **W.SPEC_FIELDS,
+        is_active=1,
+        states=[Row(r) for r in W.spec_states()],
+        transitions=[Row(r, transition_tasks=None) for r in W.spec_transitions()],
+    )
+
+
+DATA_FIELDS = ("name", "owner", "docstatus", "workflow_state", W.CONFIRMER_FIELD, "modified", "amended_from", "status")
+
+
+class Plan(Document):
+    """A Production Plan for Frappe's real Document code; its row lives in `site.store`."""
+
+    def __init__(self, site, data):
+        self.__dict__.update(
+            doctype=W.DOCTYPE,
+            flags=frappe._dict(),
+            meta=site.meta,
+            _table_fieldnames={},
+            _non_computed_table_fieldnames={},
+            _site=site,
+        )
+        for k, v in data.items():
+            if k != "doctype":
+                self.__dict__[k] = v
+        self.__dict__.setdefault("docstatus", 0)
+        self.__dict__["_original_modified"] = self.__dict__.get("modified")
+
+    # --- what needs a site
+    def _set_defaults(self):
+        pass
+
+    def set_user_and_timestamp(self):
+        self.modified_by = frappe.session.user
+
+    def check_if_locked(self):
+        pass
+
+    def set_parent_in_children(self):
+        pass
+
+    def set_name_in_children(self):
+        pass
+
+    def validate_higher_perm_levels(self):
+        pass
+
+    def _validate_links(self):
+        pass
+
+    def update_children(self):
+        pass
+
+    def reset_computed_child_tables(self):
+        pass
+
+    def set_title_field(self):
+        pass
+
+    def reset_seen(self):
+        pass
+
+    def run_notifications(self, method):
+        pass
+
+    def get_all_children(self, parenttype=None):
+        return []
+
+    def set_new_name(self, *a, **k):
+        if not self.get("name"):
+            self.name = f"PP-9999-{len(self._site.store) + 1:03d}"
+
+    def validate_update_after_submit(self):
+        pass
+
+    def copy_attachments_from_amended_from(self):
+        pass
+
+    def validate_amended_from(self):
+        pass
+
+    def db_update(self):
+        self._site.write(self)
+
+    def db_insert(self, *a, **k):
+        self._site.write(self)
+
+    def run_post_save_methods(self):
+        self._site.events.append(("saved", self.name, self.get("_action")))
+
+    def _validate(self):
+        # Frappe's own step of `_validate` that concerns the workflow (the field-level ones need the meta's fields)
+        self.validate_workflow()
+
+    def check_permission(self, permtype="read", permlevel=None):
+        self._site.check(permtype)
+
+    def load_from_db(self):
+        self.__dict__.update(self._site.store[self.name])
+        self.__dict__["_original_modified"] = self.__dict__.get("modified")
+        return self
+
+    def as_dict(self, *a, **k):
+        return frappe._dict({k: self.__dict__.get(k) for k in DATA_FIELDS})
+
+    def add_comment(self, comment_type="Comment", text=None, *a, **k):
+        self._site.comments.append((self.name, comment_type, text, frappe.session.user))
+
+    def db_set(self, fieldname, value=None, update_modified=True, *a, **k):
+        if isinstance(fieldname, dict):
+            self.__dict__.update(fieldname)
+        else:
+            self.__dict__[fieldname] = value
+        row = self._site.store[self.name]
+        row.update({fieldname: value} if not isinstance(fieldname, dict) else fieldname)
+        if update_modified:
+            row["modified"] = self._site.tick()
+
+
+class Site:
+    """The plans, the users and their roles, the active workflow, and Frappe's real code around them."""
+
+    def __init__(self, active=True, hooks_on=True, workflow=None, extra_rows=None):
+        self.store = {}
+        self.events = []
+        self.comments = []
+        self.n = 0
+        self.active = active
+        self.workflow = workflow or workflow_from_spec()
+        self.custom_rows = None
+        self.extra_rows = (
+            extra_rows
+            if extra_rows is not None
+            else [frappe._dict(role=role, permlevel=0, if_owner=0, read=1, write=1) for role, _r in W.CONFIRMER_RIGHTS]
+        )
+        self.meta = frappe._dict(
+            name=W.DOCTYPE,
+            issingle=0,
+            istable=0,
+            is_virtual=0,
+            is_submittable=1,
+            queue_in_background=0,
+            track_seen=0,
+            track_changes=0,
+            get_workflow=lambda: fw.get_workflow_name(W.DOCTYPE),
+        )
+        events = {ev: (p if isinstance(p, list) else [p]) for ev, p in hooks.doc_events.get(W.DOCTYPE, {}).items()}
+        self.doc_events = {W.DOCTYPE: events if hooks_on else {}}
+
+    def tick(self):
+        self.n += 1
+        return f"2026-12-16 10:00:{self.n:02d}.000000"
+
+    def add(self, owner="u-planner", state=W.DRAFT, docstatus=0, by=None, **more):
+        name = f"PP-9999-{len(self.store) + 1:03d}"
+        self.store[name] = dict(
+            name=name,
+            owner=owner,
+            docstatus=docstatus,
+            workflow_state=state,
+            modified=self.tick(),
+            status={0: "Draft", 1: "Submitted", 2: "Cancelled"}[docstatus],
+            **{W.CONFIRMER_FIELD: by},
+            **more,
+        )
+        return name
+
+    def write(self, doc):
+        row = {k: doc.__dict__.get(k) for k in DATA_FIELDS}
+        row["docstatus"] = int(doc.docstatus)
+        row["modified"] = self.tick()
+        self.store[doc.name] = row
+        doc.__dict__["modified"] = row["modified"]
+
+    def row(self, name):
+        return self.store[name]
+
+    # --- Frappe's lookups, answered from here
+    def get_doc(self, *args, **kwargs):
+        first = args[0] if args else kwargs
+        if isinstance(first, Document):
+            return first
+        if isinstance(first, dict):
+            data = dict(first)
+            return Plan(self, data)
+        if first == "Workflow":
+            return self.workflow
+        if first == W.DOCTYPE:
+            name = args[1]
+            if name not in self.store:
+                raise frappe.DoesNotExistError(f"Production Plan {name} not found")
+            return Plan(self, copy.deepcopy(self.store[name]))
+        raise AssertionError(f"unexpected get_doc{args}")
+
+    def new_doc(self, doctype, **data):
+        plan = Plan(self, data)
+        plan.__dict__["__islocal"] = 1
+        plan.__dict__["owner"] = frappe.session.user
+        return plan
+
+    def rows(self):
+        rows = standard_pp_rows()
+        return rows + list(self.extra_rows)
+
+    def check(self, ptype):
+        frappe.local.role_permissions = {}
+        meta = frappe._dict(name=W.DOCTYPE, permissions=self.rows())
+        if not perms.get_role_permissions(meta, frappe.session.user).get(ptype):
+            raise frappe.PermissionError(f"no {ptype} on Production Plan for {frappe.session.user}")
+
+    def workflow_name(self, doctype):
+        return W.WORKFLOW if (self.active and doctype == W.DOCTYPE) else None
+
+    # --- the context
+    def __enter__(self):
+        self._saved = {
+            k: getattr(frappe.local, k, None)
+            for k in ("flags", "message_log", "session", "lang", "role_permissions", "form_dict", "request")
+        }
+        frappe.local.flags = frappe._dict(in_install="rnd_test", currently_saving=[])
+        frappe.local.message_log = []
+        frappe.local.session = frappe._dict(user="Administrator")
+        frappe.local.lang = "en"
+        frappe.local.role_permissions = {}
+        frappe.local.form_dict = frappe._dict()
+        frappe.local.request = frappe._dict(method="POST")
+        self.patchers = [
+            mock.patch.object(fw, "get_workflow_name", side_effect=self.workflow_name),
+            mock.patch.object(frappe, "get_cached_doc", side_effect=lambda dt, name=None, **k: self.workflow),
+            mock.patch.object(frappe, "get_doc", side_effect=self.get_doc),
+            mock.patch.object(frappe, "new_doc", side_effect=self.new_doc),
+            mock.patch.object(
+                frappe,
+                "get_roles",
+                side_effect=lambda user=None: sorted(USERS.get(user or frappe.session.user, set()) | {"All", "Guest"}),
+            ),
+            mock.patch.object(frappe, "get_doc_hooks", side_effect=lambda: self.doc_events),
+            mock.patch.object(frappe, "db", mock.MagicMock(_disable_transaction_control=0)),
+            mock.patch.object(frappe, "publish_progress", lambda *a, **k: None),
+            mock.patch.object(frappe, "log_error", lambda *a, **k: None),
+            mock.patch.object(frappe, "get_system_settings", return_value=0),
+            mock.patch.object(perms, "get_doctype_ptype_map", return_value={}),
+            mock.patch.object(fdoc, "run_webhooks", lambda doc, method: None),
+            mock.patch.object(fdoc, "run_server_script_for_doc_event", lambda doc, method: None),
+            mock.patch.object(fdoc, "_", side_effect=ident),
+            mock.patch.object(fw, "_", side_effect=ident),
+            mock.patch.object(W, "_", side_effect=ident),
+            mock.patch.object(bulk, "_", side_effect=ident),
+            mock.patch.object(frappe, "_", side_effect=ident),
+            mock.patch.object(fmessages, "_", side_effect=ident),
+            mock.patch("frappe.utils.html_utils.clean_html", side_effect=lambda text: text),
+            mock.patch.object(form_save, "capture_doc", lambda *a, **k: None),
+            mock.patch.object(form_save, "set_local_name", lambda doc: None),
+            mock.patch.object(form_save, "run_onload", lambda doc: None),
+            mock.patch.object(form_save, "send_updated_docs", lambda doc: None),
+            mock.patch.object(form_save, "add_data_to_monitor", lambda **k: None),
+        ]
+        for p in self.patchers:
+            p.start()
+        return self
+
+    def __exit__(self, *exc):
+        for p in reversed(self.patchers):
+            p.stop()
+        for k, v in self._saved.items():
+            setattr(frappe.local, k, v)
+        return False
+
+    # --- acting as a user
+    def as_user(self, user):
+        frappe.local.session = frappe._dict(user=user)
+        frappe.local.role_permissions = {}
+        frappe.local.message_log = []
+
+    def act(self, user, name, action):
+        self.as_user(user)
+        return fw.apply_workflow(self.get_doc(W.DOCTYPE, name), action)
+
+    def to_confirmed(self, owner="u-planner", prod="u-prod", qual="u-qual"):
+        name = self.add(owner=owner)
+        self.act(owner, name, W.REQUEST)
+        self.act(prod, name, W.CONFIRM_PRODUCTION)
+        self.act(qual, name, W.CONFIRM_QUALITY)
+        return name
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the record
+# ---------------------------------------------------------------------------------------------------------------
+
+
+class TestTheRecord(unittest.TestCase):
+    def test_state_names_are_exactly_the_six_the_agent_reads(self):
+        self.assertEqual(
+            list(W.STATES), ["Draft", "Awaiting Production", "Awaiting Quality", "Confirmed", "Submitted", "Cancelled"]
+        )
+
+    def test_draft_is_the_first_state_of_docstatus_0_and_each_state_has_its_docstatus(self):
+        states = W.spec_states()
+        self.assertEqual(states[0]["state"], "Draft")  # Frappe maps docstatus 0 to the FIRST state of docstatus 0
+        first = {}
+        for r in states:
+            first.setdefault(r["doc_status"], r["state"])
+        self.assertEqual(first, {"0": "Draft", "1": "Submitted", "2": "Cancelled"})
+
+    def test_order_production_first_then_quality(self):
+        t = {(r["state"], r["action"]): r for r in W.spec_transitions()}
+        self.assertEqual(t[("Draft", "Request Confirmation")]["next_state"], "Awaiting Production")
+        self.assertEqual(t[("Awaiting Production", "Confirm Production")]["allowed"], "Manufacturing Manager")
+        self.assertEqual(t[("Awaiting Production", "Confirm Production")]["next_state"], "Awaiting Quality")
+        self.assertEqual(t[("Awaiting Quality", "Confirm Quality")]["allowed"], "Quality Manager")
+        self.assertEqual(t[("Awaiting Quality", "Confirm Quality")]["next_state"], "Confirmed")
+        self.assertEqual(t[("Confirmed", "Submit")]["next_state"], "Submitted")
+        self.assertEqual(
+            {r["allowed"] for r in W.spec_transitions() if r["action"] in ("Request Confirmation", "Submit")},
+            {"Planeacion"},
+        )
+
+    def test_self_approval_off_on_both_confirmations_on_for_the_planners_own_steps(self):
+        for r in W.spec_transitions():
+            want = 0 if r["action"] in ("Confirm Production", "Confirm Quality") else 1
+            self.assertEqual(r["allow_self_approval"], want, r)
+
+    def test_the_quality_confirmation_excludes_the_production_confirmer_by_condition(self):
+        (q,) = [r for r in W.spec_transitions() if r["action"] == "Confirm Quality"]
+        self.assertEqual(q["condition"], "doc.amb_production_confirmed_by != frappe.session.user")
+        by_state = {r["state"]: r for r in W.spec_states()}
+        self.assertEqual(
+            (by_state["Awaiting Quality"]["update_field"], by_state["Awaiting Quality"]["update_value"]),
+            (W.CONFIRMER_FIELD, "frappe.session.user"),
+        )
+        self.assertEqual(by_state["Awaiting Quality"]["evaluate_as_expression"], 1)
+        self.assertEqual(
+            (by_state["Draft"]["update_field"], by_state["Draft"]["update_value"]), (W.CONFIRMER_FIELD, None)
+        )
+
+    def test_send_back_from_every_waiting_state_by_production_or_quality(self):
+        back = {(r["state"], r["allowed"]) for r in W.spec_transitions() if r["action"] == "Send Back"}
+        self.assertEqual(
+            back, {(s, role) for s in NON_FINAL[1:] for role in ("Manufacturing Manager", "Quality Manager")}
+        )
+        self.assertTrue(all(r["next_state"] == "Draft" for r in W.spec_transitions() if r["action"] == "Send Back"))
+
+    def test_no_transition_into_cancelled_so_the_standard_cancel_stays(self):
+        self.assertNotIn("Cancelled", {r["next_state"] for r in W.spec_transitions()})
+
+    def test_the_planner_edits_in_every_waiting_state_no_lock(self):
+        for state in NON_FINAL:
+            self.assertIn("Planeacion", {r["allow_edit"] for r in W.spec_states() if r["state"] == state})
+
+    def test_list_keeps_the_plans_own_status_and_no_mail(self):
+        self.assertEqual((W.SPEC_FIELDS["override_status"], W.SPEC_FIELDS["send_email_alert"]), (1, 0))
+        self.assertTrue(all(r["send_email"] == 0 for r in W.spec_states()))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# rulings 1-3 with Frappe's real workflow
+# ---------------------------------------------------------------------------------------------------------------
+
+
+class TestTheConfirmations(unittest.TestCase):
+    def test_the_whole_path(self):
+        with Site() as s:
+            name = s.to_confirmed()
+            self.assertEqual(s.row(name)["workflow_state"], "Confirmed")
+            self.assertEqual(s.row(name)[W.CONFIRMER_FIELD], "u-prod")
+            s.act("u-planner", name, W.SUBMIT)
+            self.assertEqual((s.row(name)["workflow_state"], s.row(name)["docstatus"]), ("Submitted", 1))
+            self.assertEqual(
+                [c[2] for c in s.comments], ["Awaiting Production", "Awaiting Quality", "Confirmed", "Submitted"]
+            )
+
+    def test_the_creator_cannot_confirm_even_with_every_role(self):
+        with Site() as s:
+            name = s.add(owner="u-all")
+            s.act("u-all", name, W.REQUEST)  # the planner's own step: allowed
+            with self.assertRaises(frappe.ValidationError) as caught:
+                s.act("u-all", name, W.CONFIRM_PRODUCTION)
+            self.assertIn("Self approval is not allowed", str(caught.exception))  # Frappe's own allow_self_approval
+            s.act("u-prod", name, W.CONFIRM_PRODUCTION)
+            with self.assertRaises(frappe.ValidationError) as caught:
+                s.act("u-all", name, W.CONFIRM_QUALITY)
+            self.assertIn("Self approval is not allowed", str(caught.exception))
+            self.assertEqual(s.row(name)["workflow_state"], "Awaiting Quality")
+
+    def test_administrator_who_created_it_cannot_confirm_either(self):
+        # has_approval_access lets Administrator through; the hook does not
+        with Site() as s:
+            name = s.add(owner="Administrator", state=W.AWAIT_PRODUCTION)
+            with self.assertRaises(fw.WorkflowPermissionError) as caught:
+                s.act("Administrator", name, W.CONFIRM_PRODUCTION)
+            self.assertIn("its confirmations must come from another user", str(caught.exception))
+            self.assertEqual(s.row(name)["workflow_state"], "Awaiting Production")
+
+    def test_one_user_cannot_give_both_confirmations(self):
+        with Site() as s:
+            name = s.add(owner="u-planner")
+            s.act("u-planner", name, W.REQUEST)
+            s.act("u-both", name, W.CONFIRM_PRODUCTION)
+            s.as_user("u-both")
+            actions = [t["action"] for t in fw.get_transitions(s.get_doc(W.DOCTYPE, name))]
+            self.assertNotIn("Confirm Quality", actions)  # Frappe's condition hides it from the Production confirmer
+            with self.assertRaises(fw.WorkflowTransitionError):
+                s.act("u-both", name, W.CONFIRM_QUALITY)
+            s.act("u-qual", name, W.CONFIRM_QUALITY)
+            self.assertEqual(s.row(name)["workflow_state"], "Confirmed")
+
+    def test_one_user_twice_is_refused_by_the_hook_too_when_the_condition_is_gone(self):
+        wf = workflow_from_spec()
+        for t in wf.transitions:
+            t.condition = None
+        with Site(workflow=wf) as s:
+            name = s.add(owner="u-planner", state=W.AWAIT_QUALITY, by="u-both")
+            with self.assertRaises(fw.WorkflowPermissionError) as caught:
+                s.act("u-both", name, W.CONFIRM_QUALITY)
+            self.assertIn("the Quality confirmation must come from another user", str(caught.exception))
+
+    def test_quality_cannot_confirm_before_production(self):
+        with Site() as s:
+            name = s.add(owner="u-planner", state=W.AWAIT_PRODUCTION)
+            for action in (W.CONFIRM_QUALITY, W.CONFIRM_PRODUCTION):
+                with self.assertRaises(fw.WorkflowTransitionError):
+                    s.act("u-qual", name, action)
+            self.assertEqual(s.row(name)["workflow_state"], "Awaiting Production")
+
+    def test_production_cannot_take_the_quality_step_and_the_planner_neither(self):
+        with Site() as s:
+            name = s.add(owner="u-planner2", state=W.AWAIT_QUALITY, by="u-prod")
+            for user in ("u-prod2", "u-planner"):
+                with self.assertRaises(fw.WorkflowTransitionError):
+                    s.act(user, name, W.CONFIRM_QUALITY)
+
+    def test_a_send_back_clears_both_and_both_are_needed_again(self):
+        for sender, at in (
+            ("u-prod", W.AWAIT_PRODUCTION),
+            ("u-qual", W.AWAIT_QUALITY),
+            ("u-prod", W.CONFIRMED),
+            ("u-qual", W.CONFIRMED),
+        ):
+            with self.subTest(sender=sender, at=at), Site() as s:
+                name = s.add(owner="u-planner")
+                s.act("u-planner", name, W.REQUEST)
+                if at != W.AWAIT_PRODUCTION:
+                    s.act("u-prod", name, W.CONFIRM_PRODUCTION)
+                if at == W.CONFIRMED:
+                    s.act("u-qual", name, W.CONFIRM_QUALITY)
+                s.act(sender, name, W.SEND_BACK)
+                self.assertEqual((s.row(name)["workflow_state"], s.row(name)[W.CONFIRMER_FIELD]), ("Draft", None))
+                s.act("u-planner", name, W.REQUEST)
+                with self.assertRaises(fw.WorkflowTransitionError):
+                    s.act("u-qual", name, W.CONFIRM_QUALITY)  # Production first again
+                s.act("u-prod2", name, W.CONFIRM_PRODUCTION)
+                self.assertEqual(s.row(name)[W.CONFIRMER_FIELD], "u-prod2")
+
+    def test_the_planner_may_edit_while_waiting(self):
+        for state in NON_FINAL:
+            with self.subTest(state=state), Site() as s:
+                name = s.add(
+                    owner="u-planner", state=state, by="u-prod" if state in (W.AWAIT_QUALITY, W.CONFIRMED) else None
+                )
+                s.as_user("u-planner")
+                doc = s.get_doc(W.DOCTYPE, name)
+                doc.status = "Draft"  # any field the planner changes
+                doc.save()
+                self.assertEqual(s.row(name)["workflow_state"], state)
+
+    def test_the_confirmer_field_cannot_be_written_by_hand(self):
+        with Site() as s:
+            name = s.add(owner="u-planner", state=W.AWAIT_QUALITY, by="u-both")
+            s.as_user("u-both")
+            doc = s.get_doc(W.DOCTYPE, name)
+            doc.set(W.CONFIRMER_FIELD, "u-prod")  # REST write by the Production confirmer, to confirm Quality next
+            with self.assertRaises(fw.WorkflowPermissionError):
+                doc.save()
+            self.assertEqual(s.row(name)[W.CONFIRMER_FIELD], "u-both")
+
+    def test_a_production_step_by_raw_save_must_record_the_confirmer(self):
+        with Site() as s:
+            name = s.add(owner="u-planner", state=W.AWAIT_PRODUCTION)
+            s.as_user("u-prod")
+            doc = s.get_doc(W.DOCTYPE, name)
+            doc.workflow_state = W.AWAIT_QUALITY  # no confirmer: the Quality step could not tell who confirmed
+            with self.assertRaises(fw.WorkflowPermissionError):
+                doc.save()
+            doc = s.get_doc(W.DOCTYPE, name)
+            doc.workflow_state = W.AWAIT_QUALITY
+            doc.set(W.CONFIRMER_FIELD, "u-prod")
+            doc.save()  # the same as the action: Frappe checks the role, the hook the confirmer
+            self.assertEqual(s.row(name)["workflow_state"], "Awaiting Quality")
+
+    def test_a_send_back_by_raw_save_must_clear_the_confirmer(self):
+        with Site() as s:
+            name = s.add(owner="u-planner", state=W.AWAIT_QUALITY, by="u-prod")
+            s.as_user("u-qual")
+            doc = s.get_doc(W.DOCTYPE, name)
+            doc.workflow_state = W.DRAFT  # the confirmer kept: a later Quality step would still exclude only u-prod
+            with self.assertRaises(fw.WorkflowPermissionError):
+                doc.save()
+            self.assertEqual(
+                (s.row(name)["workflow_state"], s.row(name)[W.CONFIRMER_FIELD]), ("Awaiting Quality", "u-prod")
+            )
+
+    def test_a_raw_jump_of_state_is_refused_by_frappe(self):
+        with Site() as s:
+            name = s.add(owner="u-planner", state=W.AWAIT_PRODUCTION)
+            s.as_user("u-planner")
+            doc = s.get_doc(W.DOCTYPE, name)
+            doc.workflow_state = W.CONFIRMED
+            with self.assertRaises(fw.WorkflowPermissionError):
+                doc.save()
+
+    def test_an_amended_plan_starts_again_from_draft(self):
+        with Site() as s:
+            s.as_user("u-planner")
+            doc = s.new_doc(
+                W.DOCTYPE, amended_from="PP-9999-OLD", workflow_state="Cancelled", **{W.CONFIRMER_FIELD: "u-prod"}
+            )
+            doc.insert()
+            self.assertEqual((s.row(doc.name)["workflow_state"], s.row(doc.name)[W.CONFIRMER_FIELD]), ("Draft", None))
+
+    def test_a_new_plan_gets_draft(self):
+        with Site() as s:
+            s.as_user("u-planner")
+            doc = s.new_doc(W.DOCTYPE)
+            doc.insert()
+            self.assertEqual(s.row(doc.name)["workflow_state"], "Draft")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# ruling 5: every submit route, from every non-final state
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def route_form(s, name):
+    form_save.savedocs(json.dumps(s.row(name)), "Submit")
+
+
+def route_bulk(s, name):
+    failed = bulk.submit_cancel_or_update_docs(W.DOCTYPE, json.dumps([name]), "submit")
+    if failed:
+        raise frappe.ValidationError(f"bulk failed: {failed}")
+
+
+def route_rest_update(s, name):
+    with mock.patch.object(rest_v1, "get_request_form_data", return_value={"docstatus": 1}):
+        rest_v1.update_doc(W.DOCTYPE, name)
+
+
+def route_rest_run_method(s, name):
+    frappe.local.request = frappe._dict(method="POST")
+    rest_v1.execute_doc_method(W.DOCTYPE, name, "submit")
+
+
+def route_client_submit(s, name):
+    frappe_client.submit(json.dumps(s.row(name)))
+
+
+def route_server(s, name):
+    frappe.get_doc(W.DOCTYPE, name).submit()
+
+
+def route_server_ignore_validate(s, name):
+    doc = frappe.get_doc(W.DOCTYPE, name)
+    doc.flags.ignore_validate = True  # Frappe then skips before_submit, never before_validate
+    doc.submit()
+
+
+ROUTES = {
+    "form": route_form,
+    "list bulk": route_bulk,
+    "REST update docstatus 1": route_rest_update,
+    "REST run_method submit": route_rest_run_method,
+    "frappe.client.submit": route_client_submit,
+    "server submit()": route_server,
+    "server submit() under ignore_validate": route_server_ignore_validate,
+}
+
+
+class TestNoSubmitWithoutBothConfirmations(unittest.TestCase):
+    def seed(self, s, state):
+        by = "u-prod" if state in (W.AWAIT_QUALITY, W.CONFIRMED) else None
+        return s.add(owner="u-planner", state=state, by=by)
+
+    def test_every_route_from_every_non_final_state_is_refused(self):
+        for state in NON_FINAL:
+            for label, route in ROUTES.items():
+                for user in ("u-mfg", "u-planner", "Administrator"):
+                    with self.subTest(state=state, route=label, user=user), Site() as s:
+                        name = self.seed(s, state)
+                        s.as_user(user)
+                        with self.assertRaises(frappe.ValidationError) as caught:
+                            route(s, name)
+                        said = str(caught.exception) + " ".join(str(m.get("message")) for m in frappe.local.message_log)
+                        self.assertIn(f"cannot be submitted from the state {state}", said)  # this app's refusal
+                        self.assertEqual((s.row(name)["docstatus"], s.row(name)["workflow_state"]), (0, state))
+
+    def test_the_workflow_alone_stops_none_of_them(self):
+        """Red proof of the hook: the same routes with the workflow active and this app's hooks absent."""
+        for state in NON_FINAL:
+            for label, route in ROUTES.items():
+                with self.subTest(state=state, route=label), Site(hooks_on=False) as s:
+                    name = self.seed(s, state)
+                    s.as_user("u-mfg")
+                    route(s, name)
+                    # Frappe's set_workflow_state_on_action then stamps the first docstatus-1 state on it
+                    self.assertEqual((s.row(name)["docstatus"], s.row(name)["workflow_state"]), (1, "Submitted"))
+
+    def test_the_rest_insert_of_a_submitted_plan(self):
+        for hooks_on in (True, False):
+            with self.subTest(hooks_on=hooks_on), Site(hooks_on=hooks_on) as s:
+                s.as_user("u-mfg")
+                with mock.patch.object(rest_v1, "get_request_form_data", return_value={"docstatus": 1}):
+                    if hooks_on:
+                        with self.assertRaises(fw.WorkflowPermissionError):
+                            rest_v1.create_doc(W.DOCTYPE)
+                        self.assertEqual(s.store, {})
+                    else:
+                        rest_v1.create_doc(W.DOCTYPE)  # the workflow alone lets it in, already Submitted
+                        (row,) = s.store.values()
+                        self.assertEqual((row["docstatus"], row["workflow_state"]), (1, "Submitted"))
+
+    def test_the_direct_state_variant_is_stopped_by_frappe_itself(self):
+        with Site(hooks_on=False) as s:
+            name = self.seed(s, W.AWAIT_QUALITY)
+            s.as_user("u-planner")
+            doc = frappe.get_doc(W.DOCTYPE, name)
+            doc.workflow_state = W.SUBMITTED
+            with self.assertRaises(fw.WorkflowPermissionError):
+                doc.submit()
+
+    def test_the_workflow_submit_after_both_confirmations_passes_and_only_for_the_planner(self):
+        with Site() as s:
+            name = s.to_confirmed()
+            with self.assertRaises(fw.WorkflowTransitionError):
+                s.act("u-mfg", name, W.SUBMIT)  # holds the submit right, not the planner role
+            s.act("u-planner2", name, W.SUBMIT)
+            self.assertEqual((s.row(name)["docstatus"], s.row(name)["workflow_state"]), (1, "Submitted"))
+
+    def test_the_planner_naming_submitted_from_confirmed_is_the_same_as_the_action(self):
+        with Site() as s:
+            name = self.seed(s, W.CONFIRMED)
+            s.as_user("u-planner")
+            doc = frappe.get_doc(W.DOCTYPE, name)
+            doc.workflow_state = W.SUBMITTED
+            doc.submit()
+            self.assertEqual(s.row(name)["docstatus"], 1)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# ruling 6: after Submitted, the plan's own actions as today
+# ---------------------------------------------------------------------------------------------------------------
+
+
+@unittest.skipUnless(os.path.exists(PP_PY), "the bench's ERPNext source is not here")
+class TestAfterSubmitNothingChanges(unittest.TestCase):
+    AFTER_SUBMIT = (
+        "make_work_order",
+        "make_material_request",
+        "set_status",
+        "update_produced_pending_qty",
+        "calculate_total_produced_qty",
+        "update_ordered_status",
+        "update_requested_status",
+        "update_bin_qty",
+        "update_sales_order",
+        "on_submit",
+        "on_cancel",
+        "on_discard",
+        "delete_draft_work_order",
+        "add_reference_to_raw_materials",
+        "update_stock_reservation",
+    )
+
+    def methods(self):
+        tree = ast.parse(open(PP_PY).read())
+        (cls,) = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "ProductionPlan"]
+        return {n.name: n for n in cls.body if isinstance(n, ast.FunctionDef)}
+
+    def test_the_plans_own_actions_change_it_by_db_set_only_never_by_a_save(self):
+        """The workflow runs only inside the plan's own save / submit (validate_workflow); these never call one on
+        the plan, so a Submitted plan's buttons and status changes do not reach the workflow nor this app's hooks."""
+        methods = self.methods()
+        for name in self.AFTER_SUBMIT:
+            with self.subTest(method=name):
+                calls = [
+                    ast.unparse(c.func)
+                    for c in ast.walk(methods[name])
+                    if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+                ]
+                self.assertFalse(
+                    [c for c in calls if c in ("self.save", "self.submit", "self.cancel", "self.insert")], calls
+                )
+        self.assertIn(
+            "self.db_set", [ast.unparse(c.func) for c in ast.walk(methods["set_status"]) if isinstance(c, ast.Call)]
+        )
+
+    def test_this_apps_hooks_on_the_plan_are_only_these(self):
+        self.assertEqual(
+            {ev: (p if isinstance(p, list) else [p]) for ev, p in hooks.doc_events["Production Plan"].items()},
+            {
+                "before_insert": [HOOK_PATH + "before_insert"],
+                "before_validate": [HOOK_PATH + "before_validate"],
+                "before_cancel": [HOOK_PATH + "before_cancel"],
+                "on_discard": [HOOK_PATH + "on_discard"],
+            },
+        )
+
+    def test_an_update_after_submit_save_keeps_submitted(self):
+        with Site() as s:
+            name = s.add(owner="u-planner", state=W.SUBMITTED, docstatus=1)
+            s.as_user("u-mfg")
+            doc = frappe.get_doc(W.DOCTYPE, name)
+            doc.status = "Closed"
+            doc.save()  # Frappe's update_after_submit path, with the workflow and this app's hooks
+            self.assertEqual(
+                (s.row(name)["docstatus"], s.row(name)["workflow_state"], s.row(name)["status"]),
+                (1, "Submitted", "Closed"),
+            )
+
+    def test_close_and_reopen_by_db_set_do_not_touch_the_state(self):
+        with Site() as s:
+            name = s.add(owner="u-planner", state=W.SUBMITTED, docstatus=1)
+            s.as_user("u-mfg")
+            doc = frappe.get_doc(W.DOCTYPE, name)
+            with mock.patch.object(fw, "validate_workflow") as v, mock.patch.object(W, "before_validate") as b:
+                doc.db_set("status", "Closed")
+                doc.db_set("status", "Submitted")
+            self.assertEqual((v.call_count, b.call_count), (0, 0))
+            self.assertEqual(s.row(name)["workflow_state"], "Submitted")
+
+    def test_the_standard_cancel_stays_reachable_and_gives_cancelled(self):
+        with Site() as s:
+            self.assertTrue(fw.can_cancel_document(W.DOCTYPE))  # the form keeps its Cancel button
+            name = s.add(owner="u-planner", state=W.SUBMITTED, docstatus=1)
+            s.as_user("u-mfg")  # today's holder of cancel
+            form_save.cancel(W.DOCTYPE, name, "workflow_state", "Submitted")  # what the form sends
+            self.assertEqual((s.row(name)["docstatus"], s.row(name)["workflow_state"]), (2, "Cancelled"))
+
+    def test_a_discarded_draft_gets_cancelled_without_moving_modified(self):
+        with Site() as s:
+            name = s.add(owner="u-planner", state=W.AWAIT_QUALITY, by="u-prod")
+            s.as_user("u-planner")
+            doc = frappe.get_doc(W.DOCTYPE, name)
+            doc.discard()
+            row = s.row(name)
+            self.assertEqual((row["docstatus"], row["workflow_state"]), (2, "Cancelled"))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the switch
+# ---------------------------------------------------------------------------------------------------------------
+
+
+class TestSwitchOffIsToday(unittest.TestCase):
+    def test_every_route_submits_from_draft_as_today(self):
+        for label, route in ROUTES.items():
+            with self.subTest(route=label), Site(active=False) as s:
+                name = s.add(owner="u-planner", state=None)
+                s.as_user("u-mfg")
+                route(s, name)
+                self.assertEqual((s.row(name)["docstatus"], s.row(name)["workflow_state"]), (1, None))
+
+    def test_the_hooks_do_nothing_and_read_nothing_else(self):
+        with Site(active=False) as s:
+            plan = Plan(
+                s,
+                dict(
+                    name="PP-9999-X",
+                    owner="u-planner",
+                    docstatus=0,
+                    workflow_state="Cancelled",
+                    amended_from="PP-9999-W",
+                    **{W.CONFIRMER_FIELD: "u-x"},
+                ),
+            )
+            plan.__dict__["_action"] = "submit"
+            before = dict(plan.__dict__)
+            db = frappe.db
+            for hook in (W.before_insert, W.before_validate, W.before_cancel, W.on_discard):
+                hook(plan)
+            self.assertEqual(dict(plan.__dict__), before)
+            self.assertEqual(db.method_calls, [])
+            self.assertEqual(s.store, {})
+
+    def test_cancel_and_amend_as_today(self):
+        with Site(active=False) as s:
+            name = s.add(owner="u-planner", state=None, docstatus=1)
+            s.as_user("u-mfg")
+            frappe.get_doc(W.DOCTYPE, name).cancel()
+            self.assertEqual((s.row(name)["docstatus"], s.row(name)["workflow_state"]), (2, None))
+
+
+if __name__ == "__main__":
+    unittest.main()

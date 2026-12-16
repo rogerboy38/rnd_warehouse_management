@@ -1,0 +1,494 @@
+"""How the confirmation workflow and its rights reach a site, DB-free.
+
+1. The asserter (`pp_workflow.assert_workflow`, `enable`, `disable`) against an in-memory site that also holds the
+   rnd "Work Order Scheduling" workflow: what it writes, what it never touches, that it re-runs without a write.
+2. The spec through Frappe 16.17.5's REAL Workflow controller: `validate_docstatus`, `set_active` (whose SQL is
+   caught) and `update_default_workflow_status` together with this app's `map_existing_plans`, both run on an
+   SQLite table of plans: counts, and `modified` unchanged.
+3. The confirmers' rows on Production Plan through Frappe's real permission functions (test_t528_planner_rights'
+   in-memory site) and the effective rights through Frappe's real `get_role_permissions`.
+4. The Spanish rows of the workflow's names and sentences.
+
+Run with `python -m pytest tests/test_t528_install.py` from the repository root.
+"""
+
+import csv
+import json
+import os
+import re
+import sqlite3
+import sys
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+sys.path.insert(0, HERE)
+APP = os.path.join(ROOT, "rnd_warehouse_management")
+
+import frappe  # noqa: E402
+from frappe.workflow.doctype.workflow.workflow import Workflow  # noqa: E402
+
+from rnd_warehouse_management.rnd_warehouse_management import perm_rows  # noqa: E402
+from rnd_warehouse_management.rnd_warehouse_management import pp_workflow as W  # noqa: E402
+
+ES = os.path.join(APP, "translations", "es.csv")
+
+
+def ident(text, *a, **k):
+    return text
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 1. the asserter
+# ---------------------------------------------------------------------------------------------------------------
+
+WO_WORKFLOW = {
+    "doctype": "Workflow",
+    "name": "Work Order Scheduling",
+    "workflow_name": "Work Order Scheduling",
+    "document_type": "Work Order",
+    "is_active": 1,
+    "workflow_state_field": "workflow_state",
+    "states": [{"state": "Draft", "doc_status": "0", "allow_edit": "Planeacion"}],
+    "transitions": [{"state": "Draft", "action": "Schedule", "next_state": "Scheduled", "allowed": "Planeacion"}],
+}
+
+
+class Rec(frappe._dict):
+    """A record of the in-memory site; insert / save write it back and are counted."""
+
+    def insert(self, ignore_permissions=False):
+        self._site.put(self, "insert")
+        return self
+
+    def save(self, ignore_permissions=False):
+        self._site.put(self, "save")
+        return self
+
+    def set(self, key, value):
+        self[key] = value
+
+    def update(self, d):
+        dict.update(self, d)
+        return self
+
+
+class RecordSite:
+    def __init__(self, records=(), pp_fields=()):
+        self.records = {}
+        self.writes = []
+        self.pp_fields = set(pp_fields)
+        for r in records:
+            r = json.loads(json.dumps(r))
+            self.records[(r["doctype"], r["name"])] = r
+
+    def key_name(self, doc):
+        if doc.get("name"):
+            return doc["name"]
+        dt = doc["doctype"]
+        if dt == "Workflow":
+            return doc["workflow_name"]
+        if dt == "Workflow State":
+            return doc["workflow_state_name"]
+        if dt == "Workflow Action Master":
+            return doc["workflow_action_name"]
+        if dt == "Custom Field":
+            return f"{doc['dt']}-{doc['fieldname']}"
+        raise AssertionError(dt)
+
+    def put(self, doc, how):
+        data = {k: v for k, v in doc.items() if not k.startswith("_")}
+        data["name"] = self.key_name(data)
+        if data["doctype"] == "Workflow" and data.get("is_active"):
+            # Frappe's Workflow.set_active: other workflows OF THE SAME DocType are switched off
+            for (dt, _n), r in self.records.items():
+                if dt == "Workflow" and r["document_type"] == data["document_type"] and r["name"] != data["name"]:
+                    r["is_active"] = 0
+        self.records[(data["doctype"], data["name"])] = json.loads(json.dumps(data))
+        self.writes.append((how, data["doctype"], data["name"]))
+
+    def find(self, dt, filters):
+        if isinstance(filters, str):
+            return self.records.get((dt, filters))
+        for (d, _n), r in self.records.items():
+            if d == dt and all(r.get(k) == v for k, v in filters.items()):
+                return r
+        return None
+
+    # --- frappe's calls
+    def exists(self, dt, name=None):
+        if dt == "DocType":
+            return True
+        return bool(self.find(dt, name if name is not None else {}))
+
+    def get_value(self, dt, filters, fields=None, as_dict=False):
+        r = self.find(dt, filters)
+        if not r:
+            return None
+        if isinstance(fields, (list, tuple)):
+            return frappe._dict({f: r.get(f) for f in fields}) if as_dict else tuple(r.get(f) for f in fields)
+        return r.get(fields)
+
+    def get_doc(self, *args, **kwargs):
+        if isinstance(args[0], dict):
+            doc = Rec(json.loads(json.dumps(args[0])))
+        else:
+            doc = Rec(json.loads(json.dumps(self.records[(args[0], args[1])])))
+        doc["_site"] = self
+        return doc
+
+    def get_all(self, dt, filters=None, pluck=None, fields=None, **k):
+        rows = [
+            r
+            for (d, _n), r in self.records.items()
+            if d == dt and all(r.get(a) == b for a, b in (filters or {}).items() if not isinstance(b, list))
+        ]
+        return [r[pluck] for r in rows] if pluck else rows
+
+    def meta(self, dt):
+        site = self
+        return frappe._dict(get_field=lambda f: f in site.pp_fields)
+
+    def patch(self):
+        db = mock.MagicMock()
+        db.exists.side_effect = self.exists
+        db.get_value.side_effect = self.get_value
+        db.has_column.return_value = False
+        return [
+            mock.patch.object(frappe, "db", db),
+            mock.patch.object(frappe, "get_doc", side_effect=self.get_doc),
+            mock.patch.object(frappe, "get_all", side_effect=self.get_all),
+            mock.patch.object(frappe, "get_meta", side_effect=self.meta),
+            mock.patch.object(frappe, "clear_cache", lambda **k: None),
+            mock.patch.object(W, "say", lambda text: None),
+        ]
+
+    def __enter__(self):
+        self.patchers = self.patch()
+        for p in self.patchers:
+            p.start()
+        return self
+
+    def __exit__(self, *exc):
+        for p in reversed(self.patchers):
+            p.stop()
+        return False
+
+    def wf(self):
+        return self.records.get(("Workflow", W.WORKFLOW))
+
+
+class TestTheAsserter(unittest.TestCase):
+    def test_a_new_site_gets_the_record_inactive_and_the_work_order_workflow_is_untouched(self):
+        with RecordSite([WO_WORKFLOW, {"doctype": "Workflow State", "name": "Draft", "style": "Inverse"}]) as site:
+            self.assertTrue(W.assert_workflow())
+            wf = site.wf()
+            self.assertEqual(wf["is_active"], 0)
+            self.assertEqual(wf["document_type"], "Production Plan")
+            self.assertEqual(W.differs(Rec(wf)), [])
+            self.assertEqual(site.records[("Workflow", "Work Order Scheduling")], WO_WORKFLOW)
+            self.assertNotIn(("save", "Workflow", "Work Order Scheduling"), site.writes)
+            # masters: only the missing ones; an existing master keeps its own style
+            self.assertEqual(site.records[("Workflow State", "Draft")]["style"], "Inverse")
+            self.assertNotIn(("insert", "Workflow State", "Draft"), site.writes)
+            made = {n for how, dt, n in site.writes if dt == "Workflow State"}
+            self.assertEqual(made, set(W.STATES) - {"Draft"})
+            self.assertEqual({n for how, dt, n in site.writes if dt == "Workflow Action Master"}, set(W.ACTIONS))
+            cf = site.records[("Custom Field", "Production Plan-amb_production_confirmed_by")]
+            self.assertEqual(
+                (cf["fieldtype"], cf["options"], cf["hidden"], cf["read_only"], cf["no_copy"]),
+                ("Link", "User", 1, 1, 1),
+            )
+            self.assertNotIn("module", cf)  # never exported by this app's Custom Field fixture (module RND)
+
+    def test_it_re_runs_without_a_write(self):
+        with RecordSite([WO_WORKFLOW]) as site:
+            W.assert_workflow()
+            site.writes.clear()
+            self.assertTrue(W.assert_workflow())
+            self.assertEqual(site.writes, [])
+
+    def test_a_changed_record_is_put_back_and_its_switch_kept(self):
+        for active in (0, 1):
+            with self.subTest(active=active), RecordSite([WO_WORKFLOW]) as site:
+                W.assert_workflow()
+                wf = site.wf()
+                wf["is_active"] = active
+                wf["transitions"][1]["allow_self_approval"] = 1  # self-approval switched on by hand
+                site.writes.clear()
+                self.assertEqual(W.differs(Rec(wf)), ["transitions"])
+                W.assert_workflow()
+                self.assertEqual(site.writes, [("save", "Workflow", W.WORKFLOW)])
+                self.assertEqual(W.differs(Rec(site.wf())), [])
+                self.assertEqual(site.wf()["is_active"], active)
+                self.assertEqual(site.records[("Workflow", "Work Order Scheduling")], WO_WORKFLOW)
+
+    def test_a_record_of_that_name_for_another_doctype_is_not_touched(self):
+        other = dict(WO_WORKFLOW, name=W.WORKFLOW, workflow_name=W.WORKFLOW)
+        with RecordSite([other]) as site:
+            self.assertFalse(W.assert_workflow())
+            self.assertEqual(site.writes, [])
+            self.assertEqual(site.records[("Workflow", W.WORKFLOW)], other)
+
+    def test_a_field_of_that_name_that_is_not_ours_stops_it(self):
+        bad = {
+            "doctype": "Custom Field",
+            "name": "Production Plan-amb_production_confirmed_by",
+            "dt": "Production Plan",
+            "fieldname": W.CONFIRMER_FIELD,
+            "fieldtype": "Data",
+            "options": None,
+        }
+        for records, fields in (([bad], ()), ([], (W.CONFIRMER_FIELD,))):
+            with self.subTest(fields=fields), RecordSite(records, pp_fields=fields) as site:
+                self.assertFalse(W.assert_workflow())
+                self.assertEqual(site.writes, [])
+
+    def test_enable_refuses_while_another_workflow_is_active_on_the_plan(self):
+        theirs = dict(WO_WORKFLOW, name="Site PP Flow", workflow_name="Site PP Flow", document_type="Production Plan")
+        with RecordSite([WO_WORKFLOW, theirs]) as site, mock.patch.object(W.perm_rows, "grant") as grant:
+            W.enable()
+            self.assertEqual(site.writes, [])
+            grant.assert_not_called()
+            self.assertEqual(site.records[("Workflow", "Site PP Flow")]["is_active"], 1)
+
+    def test_enable_then_disable(self):
+        with (
+            RecordSite([WO_WORKFLOW]) as site,
+            mock.patch.object(W.perm_rows, "grant") as grant,
+            mock.patch.object(W.perm_rows, "revoke") as revoke,
+        ):
+            W.enable()
+            grant.assert_called_once_with(W.RIGHTS_KEY, "Production Plan", W.CONFIRMER_RIGHTS, say=W.say)
+            self.assertEqual(site.wf()["is_active"], 1)
+            self.assertEqual(site.records[("Workflow", "Work Order Scheduling")]["is_active"], 1)
+            W.enable()  # again: nothing more
+            self.assertEqual(grant.call_count, 2)
+            W.disable()
+            revoke.assert_called_once_with(W.RIGHTS_KEY, say=W.say)
+            self.assertEqual(site.wf()["is_active"], 0)
+            self.assertEqual(W.differs(Rec(site.wf())), [])
+
+    def test_the_rights_it_grants_are_read_and_write_for_the_two_confirming_roles_only(self):
+        self.assertEqual(
+            W.CONFIRMER_RIGHTS, (("Manufacturing Manager", ("read", "write")), ("Quality Manager", ("read", "write")))
+        )
+
+
+class TestTheSpecPassesFrappesOwnWorkflowController(unittest.TestCase):
+    def fake(self):
+        return frappe._dict(
+            document_type="Production Plan",
+            workflow_state_field="workflow_state",
+            is_active=1,
+            states=[frappe._dict(r) for r in W.spec_states()],
+            transitions=[frappe._dict(r, idx=i + 1) for i, r in enumerate(W.spec_transitions())],
+        )
+
+    def test_validate_docstatus(self):
+        with mock.patch.object(frappe, "_", side_effect=ident):
+            Workflow.validate_docstatus(self.fake())  # raises on a cancelled-state transition or 1 -> 0
+
+    def test_set_active_switches_off_only_workflows_of_the_production_plan(self):
+        db = mock.MagicMock()
+        with mock.patch.object(frappe, "db", db):
+            Workflow.set_active(self.fake())
+        ((sql, args),) = [c.args for c in db.sql.call_args_list]
+        self.assertIn("`document_type`=%s", sql)
+        self.assertEqual(args, "Production Plan")
+
+
+class SqlitePlans:
+    """`tabProduction Plan` in SQLite; frappe.db.sql runs there (`%s` becomes `?`)."""
+
+    def __init__(self, rows):
+        self.con = sqlite3.connect(":memory:")
+        self.con.execute(
+            "create table `tabProduction Plan` (name text, docstatus int, workflow_state text, modified text)"
+        )
+        self.con.executemany("insert into `tabProduction Plan` values (?, ?, ?, ?)", rows)
+
+    def sql(self, query, values=()):
+        if isinstance(values, str):
+            values = (values,)
+        return self.con.execute(query.replace("%s", "?"), tuple(values)).fetchall()
+
+    def all(self):
+        return self.con.execute(
+            "select name, docstatus, workflow_state, modified from `tabProduction Plan` order by name"
+        ).fetchall()
+
+
+def plans():
+    rows, n = [], 0
+    for docstatus, state, count in (
+        (0, None, 7),
+        (0, "", 1),
+        (1, None, 5),
+        (2, None, 3),
+        (0, "Awaiting Quality", 1),  # a draft already waiting keeps its state
+        (1, "Awaiting Quality", 1),  # submitted while the switch was off
+        (0, "Cancelled", 1),  # an amended copy made while the switch was off
+        (1, "Submitted", 2),
+    ):
+        for _i in range(count):
+            n += 1
+            rows.append((f"PP-9999-{n:03d}", docstatus, state, f"2026-01-{n:02d} 08:00:00"))
+    return rows
+
+
+class FakeWorkflow:
+    """What `Workflow.update_default_workflow_status` reads of its record."""
+
+    document_type = "Production Plan"
+    workflow_state_field = "workflow_state"
+
+    def get(self, key):
+        return [frappe._dict(r) for r in W.spec_states()] if key == "states" else None
+
+
+class TestExistingPlans(unittest.TestCase):
+    def run_install(self, rows):
+        site = SqlitePlans(rows)
+        db = mock.MagicMock()
+        db.sql.side_effect = site.sql
+        db.has_column.return_value = True
+        with mock.patch.object(frappe, "db", db):
+            fake = FakeWorkflow()
+            Workflow.update_default_workflow_status(fake)  # what Frappe runs on every save of the Workflow
+            mapped = W.map_existing_plans()
+            again = W.map_existing_plans()
+        return site, mapped, again
+
+    def test_frappe_alone_maps_the_empty_ones_by_docstatus_to_the_first_state(self):
+        site = SqlitePlans(plans())
+        db = mock.MagicMock()
+        db.sql.side_effect = site.sql
+        with mock.patch.object(frappe, "db", db):
+            fake = FakeWorkflow()
+            Workflow.update_default_workflow_status(fake)
+        got = {}
+        for _n, ds, st, _m in site.all():
+            got[(ds, st)] = got.get((ds, st), 0) + 1
+        self.assertEqual(
+            got,
+            {
+                (0, "Draft"): 8,
+                (1, "Submitted"): 7,
+                (2, "Cancelled"): 3,
+                (0, "Awaiting Quality"): 1,
+                (1, "Awaiting Quality"): 1,
+                (0, "Cancelled"): 1,
+            },
+        )
+
+    def test_every_plan_gets_its_state_counted_and_modified_unchanged(self):
+        before = plans()
+        site, mapped, again = self.run_install(before)
+        after = site.all()
+        self.assertEqual(
+            [(n, m) for n, _d, _s, m in after], [(n, m) for n, _d, _s, m in before]
+        )  # `modified` as it was
+        got = {}
+        for _n, ds, st, _m in after:
+            got[(ds, st)] = got.get((ds, st), 0) + 1
+        self.assertEqual(got, {(0, "Draft"): 9, (0, "Awaiting Quality"): 1, (1, "Submitted"): 8, (2, "Cancelled"): 3})
+        self.assertEqual(mapped, {"Draft": 1, "Submitted": 1, "Cancelled": 0})  # what Frappe's own step left over
+        self.assertEqual(again, {"Draft": 0, "Submitted": 0, "Cancelled": 0})
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 3. rights rows
+# ---------------------------------------------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------------------------------------------
+# 3. the confirmers' rows on the Production Plan (the in-memory permission site of test_t528_planner_rights)
+# ---------------------------------------------------------------------------------------------------------------
+
+from test_t528_planner_rights import PP_JSON, QUIET, PermSite  # noqa: E402
+
+
+@unittest.skipUnless(os.path.exists(PP_JSON), "the bench's ERPNext source is not here")
+class TestTheConfirmersRowsOnTheProductionPlan(unittest.TestCase):
+    def test_standard_rows_give_the_confirmers_nothing(self):
+        with PermSite() as site:
+            self.assertEqual(site.effective("Production Plan", "Manufacturing Manager"), set())
+            self.assertEqual(site.effective("Production Plan", "Quality Manager"), set())
+
+    def test_grant_gives_read_and_write_only_and_keeps_the_manufacturing_user(self):
+        with PermSite() as site:
+            mu = site.effective("Production Plan", "Manufacturing User")
+            perm_rows.grant(W.RIGHTS_KEY, "Production Plan", W.CONFIRMER_RIGHTS, **QUIET)
+            for role in ("Manufacturing Manager", "Quality Manager"):
+                self.assertEqual(site.effective("Production Plan", role), {"read", "write"})
+            self.assertEqual(site.effective("Production Plan", "Manufacturing User"), mu)
+            self.assertEqual(site.effective("Production Plan", "Planeacion"), set())
+            perm_rows.grant(W.RIGHTS_KEY, "Production Plan", W.CONFIRMER_RIGHTS, **QUIET)
+            self.assertEqual(len(site.rows("Production Plan")), len(site.standard["Production Plan"]) + 2)
+            perm_rows.revoke(W.RIGHTS_KEY, **QUIET)
+            self.assertEqual(site.rows("Production Plan"), [])  # back on the standard rows
+
+    def test_write_lands_on_the_new_row_not_on_an_if_owner_row_of_the_same_role(self):
+        owner_row = dict(parent="Production Plan", role="Quality Manager", read=1, if_owner=1)
+        with PermSite([owner_row]) as site:
+            perm_rows.grant(W.RIGHTS_KEY, "Production Plan", W.CONFIRMER_RIGHTS, **QUIET)
+            self.assertIn(("Quality Manager", 0, 1, ("read",)), site.rows("Production Plan"))
+            self.assertIn(("Quality Manager", 0, 0, ("read", "write")), site.rows("Production Plan"))
+
+    def test_a_missing_role_gets_no_row(self):
+        with PermSite() as site:
+            site.ROLES = PermSite.ROLES - {"Quality Manager"}
+            perm_rows.grant(W.RIGHTS_KEY, "Production Plan", W.CONFIRMER_RIGHTS, **QUIET)
+            self.assertNotIn("Quality Manager", {r[0] for r in site.rows("Production Plan")})
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# 4. translations of the workflow
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def es_rows():
+    return {r[0]: r[1] for r in csv.reader(open(ES, encoding="utf-8")) if r}
+
+
+class TestWorkflowTranslations(unittest.TestCase):
+    OURS = (
+        "Awaiting Production",
+        "Awaiting Quality",
+        "Request Confirmation",
+        "Confirm Production",
+        "Confirm Quality",
+        "Send Back",
+        "Production Plan Confirmation",
+        "Production confirmed by",
+    )
+    GENERIC = ("Draft", "Submitted", "Cancelled", "Confirmed", "Submit", "Cancel")
+
+    def test_each_name_of_ours_has_a_spanish_row_and_no_generic_word_has_one(self):
+        rows = es_rows()
+        for text in self.OURS:
+            self.assertTrue(rows.get(text), text)
+        for text in self.GENERIC:
+            self.assertNotIn(text, rows)
+
+    def test_every_sentence_of_the_module_has_a_row(self):
+        src = open(os.path.join(APP, "rnd_warehouse_management", "pp_workflow.py"), encoding="utf-8").read()
+        sentences = set()
+        for m in re.finditer(r'_\(\s*((?:"[^"]*"\s*)+)\)', src):
+            sentences.add("".join(re.findall(r'"([^"]*)"', m.group(1))))
+        self.assertGreaterEqual(len(sentences), 4)
+        rows = es_rows()
+        self.assertEqual(sorted(s for s in sentences if s not in rows), [])
+
+    def test_names_used_by_the_spec_are_these(self):
+        self.assertEqual(
+            set(W.ACTIONS) - set(self.GENERIC),
+            {"Request Confirmation", "Confirm Production", "Confirm Quality", "Send Back"},
+        )
+        self.assertEqual(set(W.STATES) - set(self.GENERIC), {"Awaiting Production", "Awaiting Quality"})
+
+
+if __name__ == "__main__":
+    unittest.main()

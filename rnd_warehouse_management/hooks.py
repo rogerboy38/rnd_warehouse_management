@@ -72,6 +72,13 @@ doc_events = {
         "before_save": "rnd_warehouse_management.rnd_warehouse_management.work_order.before_save",
         "on_submit": "rnd_warehouse_management.rnd_warehouse_management.work_order.on_submit"
     },
+    # the Production Plan confirmation workflow: every hook is inert until its Workflow record is active (pp_workflow)
+    "Production Plan": {
+        "before_insert": "rnd_warehouse_management.rnd_warehouse_management.pp_workflow.before_insert",
+        "before_validate": "rnd_warehouse_management.rnd_warehouse_management.pp_workflow.before_validate",
+        "before_cancel": "rnd_warehouse_management.rnd_warehouse_management.pp_workflow.before_cancel",
+        "on_discard": "rnd_warehouse_management.rnd_warehouse_management.pp_workflow.on_discard",
+    },
     "Warehouse": {
         # TASKS-344 H-3: before_validate runs before Frappe honours ignore_validate; before_save does not
         "before_validate": "rnd_warehouse_management.rnd_warehouse_management.warehouse.before_validate",

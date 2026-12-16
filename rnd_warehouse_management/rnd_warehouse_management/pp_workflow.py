@@ -1,0 +1,453 @@
+"""The confirmation workflow of the Production Plan: the Planner asks, Production confirms, then Quality confirms,
+and only then the Planner submits.
+
+    Draft --Request Confirmation (Planeacion)--> Awaiting Production
+    Awaiting Production --Confirm Production (Manufacturing Manager, never the plan's creator)--> Awaiting Quality
+    Awaiting Quality --Confirm Quality (Quality Manager, never the creator, never the Production confirmer)--> Confirmed
+    Confirmed --Submit (Planeacion)--> Submitted
+    Awaiting Production / Awaiting Quality / Confirmed --Send Back (Manufacturing Manager or Quality Manager)--> Draft
+    Cancelled: set when a submitted plan is cancelled the standard way (no transition, so the Cancel button and its
+    rights stay as they are without the workflow).
+
+THE SWITCH is the `is_active` box of the Workflow record "Production Plan Confirmation", the very fact Frappe reads to
+decide whether a workflow is in force (`frappe.model.workflow.get_workflow_name`); every hook of this module reads the
+same fact and does nothing while it is off. Default: off (no record at all until `enable` or `assert_workflow` runs;
+`assert_workflow` makes it inactive and never changes the box of a record that exists). On and off:
+
+    bench --site <site> execute rnd_warehouse_management.rnd_warehouse_management.pp_workflow.enable
+    bench --site <site> execute rnd_warehouse_management.rnd_warehouse_management.pp_workflow.disable
+    bench --site <site> execute rnd_warehouse_management.rnd_warehouse_management.pp_workflow.status   (read only)
+
+No migrate is needed: the Workflow, its masters and the two Custom Fields are records made at run time (a Custom Field
+insert alters the table at once, and that DDL commits in MariaDB). Each command prints a read-back.
+
+WHAT FRAPPE'S WORKFLOW DOES NOT STOP on Frappe 16.17.5 (`model/document.py`, `model/workflow.py`): a plain submit
+leaves the state unchanged, so `validate_workflow` sees no transition, and `set_workflow_state_on_action` then sets
+the first state of docstatus 1 (Submitted). So the form's Submit, the list's bulk Submit
+(`submit_cancel_or_update_docs`), REST (`docstatus: 1` on update or insert, `run_method=submit`),
+`frappe.client.submit` and a server-side `doc.submit()` all pass from any state; the desk only HIDES the buttons.
+`before_validate` here refuses every submit whose stored state is not Confirmed or whose new state is not
+Submitted (= the workflow's own Submit action, whose role Frappe checks). `before_validate` and not `before_submit`:
+Frappe skips `before_submit` under `flags.ignore_validate`, never `before_validate`.
+
+ONE USER, TWO CONFIRMATIONS: Frappe's `allow_self_approval` only compares the user with the plan's OWNER. The second
+confirmation is kept from the first confirmer by Frappe's own means: the state Awaiting Quality writes the confirming
+user into the hidden field `amb_production_confirmed_by` (Workflow Document State `update_field`, an expression),
+Draft empties it, and the Quality transition has the condition `doc.amb_production_confirmed_by !=
+frappe.session.user`. A condition can be bypassed by writing the field, so `before_validate` also lets the field
+change only with those two transitions, and refuses the Quality confirmation of the Production confirmer and every
+confirmation by the creator (also for Administrator, whom `has_approval_access` lets through).
+"""
+
+import frappe
+from frappe import _
+from frappe.model.workflow import WorkflowPermissionError
+
+from rnd_warehouse_management.rnd_warehouse_management import perm_rows
+
+DOCTYPE = "Production Plan"
+WORKFLOW = "Production Plan Confirmation"
+STATE_FIELD = "workflow_state"
+CONFIRMER_FIELD = "amb_production_confirmed_by"
+CONFIRMER_LABEL = "Production confirmed by"
+
+DRAFT = "Draft"
+AWAIT_PRODUCTION = "Awaiting Production"
+AWAIT_QUALITY = "Awaiting Quality"
+CONFIRMED = "Confirmed"
+SUBMITTED = "Submitted"
+CANCELLED = "Cancelled"
+DRAFT_STATES = (DRAFT, AWAIT_PRODUCTION, AWAIT_QUALITY, CONFIRMED)
+
+REQUEST = "Request Confirmation"
+CONFIRM_PRODUCTION = "Confirm Production"
+CONFIRM_QUALITY = "Confirm Quality"
+SEND_BACK = "Send Back"
+SUBMIT = "Submit"
+ACTIONS = (REQUEST, CONFIRM_PRODUCTION, CONFIRM_QUALITY, SEND_BACK, SUBMIT)
+
+PLANNER = "Planeacion"  # ships with this app
+PRODUCTION = "Manufacturing Manager"  # ERPNext
+QUALITY = "Quality Manager"  # ERPNext
+EDITORS = (PLANNER, "Manufacturing User")  # who edits the plan today (the standard rights) and the planner
+
+# state -> (docstatus, the Workflow State master's style when this module has to create it)
+STATES = {
+    DRAFT: ("0", None),
+    AWAIT_PRODUCTION: ("0", "Warning"),
+    AWAIT_QUALITY: ("0", "Warning"),
+    CONFIRMED: ("0", "Info"),
+    SUBMITTED: ("1", "Success"),
+    CANCELLED: ("2", "Danger"),
+}
+# entering the state writes the confirmer field: Awaiting Quality the acting user, Draft (a send-back) empties it
+STATE_UPDATES = {AWAIT_QUALITY: ("frappe.session.user", 1), DRAFT: (None, 0)}
+TWICE_CONDITION = f"doc.{CONFIRMER_FIELD} != frappe.session.user"
+TRANSITIONS = (
+    (DRAFT, REQUEST, AWAIT_PRODUCTION, PLANNER, 1, None),
+    (AWAIT_PRODUCTION, CONFIRM_PRODUCTION, AWAIT_QUALITY, PRODUCTION, 0, None),
+    (AWAIT_QUALITY, CONFIRM_QUALITY, CONFIRMED, QUALITY, 0, TWICE_CONDITION),
+    (CONFIRMED, SUBMIT, SUBMITTED, PLANNER, 1, None),
+) + tuple((state, SEND_BACK, DRAFT, role, 1, None) for state in DRAFT_STATES[1:] for role in (PRODUCTION, QUALITY))
+
+# the least a confirmer needs on Production Plan on Frappe 16.17.5: `get_transitions` asks read, `apply_workflow`
+# saves the plan under the user's own write right. No create, submit, cancel or delete.
+RIGHTS_KEY = "rnd_pp_confirmation_docperms"
+CONFIRMER_RIGHTS = ((PRODUCTION, ("read", "write")), (QUALITY, ("read", "write")))
+
+
+def say(text):
+    print(f"pp_workflow: {text}")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the switch
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def is_on():
+    """True when this module's workflow is the active workflow of Production Plan (Frappe's own, cached, reading)."""
+    from frappe.model.workflow import get_workflow_name
+
+    return get_workflow_name(DOCTYPE) == WORKFLOW
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the record, as it must be
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def spec_states():
+    rows = []
+    for state, (doc_status, _style) in STATES.items():
+        update_value, as_expression = STATE_UPDATES.get(state, (None, 0))
+        for role in EDITORS:
+            rows.append(
+                {
+                    "state": state,
+                    "doc_status": doc_status,
+                    "allow_edit": role,
+                    "update_field": CONFIRMER_FIELD if state in STATE_UPDATES else None,
+                    "update_value": update_value,
+                    "evaluate_as_expression": as_expression,
+                    "send_email": 0,
+                }
+            )
+    return rows
+
+
+def spec_transitions():
+    return [
+        {
+            "state": state,
+            "action": action,
+            "next_state": next_state,
+            "allowed": role,
+            "allow_self_approval": self_ok,
+            "condition": condition,
+            "send_email_to_creator": 0,
+        }
+        for state, action, next_state, role, self_ok, condition in TRANSITIONS
+    ]
+
+
+SPEC_FIELDS = {
+    "workflow_name": WORKFLOW,
+    "document_type": DOCTYPE,
+    "workflow_state_field": STATE_FIELD,
+    "override_status": 1,  # the list keeps the plan's own status (Draft, Submitted, In Process, Closed ...)
+    "send_email_alert": 0,
+}
+
+
+STATE_KEYS = (
+    "state",
+    "doc_status",
+    "allow_edit",
+    "update_field",
+    "update_value",
+    "evaluate_as_expression",
+    "send_email",
+)
+TRANSITION_KEYS = (
+    "state",
+    "action",
+    "next_state",
+    "allowed",
+    "allow_self_approval",
+    "condition",
+    "send_email_to_creator",
+)
+INT_KEYS = ("evaluate_as_expression", "send_email", "allow_self_approval", "send_email_to_creator")
+
+
+def _rows(rows, keys):
+    """Rows as comparable tuples: checks as 0/1, empty texts as None, in their order."""
+    return [tuple(int(r.get(k) or 0) if k in INT_KEYS else (r.get(k) or None) for k in keys) for r in rows]
+
+
+def differs(doc):
+    """What of the Workflow record differs from the spec (a list of words; empty when it is as it must be)."""
+    out = [k for k, v in SPEC_FIELDS.items() if doc.get(k) != v]
+    if _rows(doc.get("states") or [], STATE_KEYS) != _rows(spec_states(), STATE_KEYS):
+        out.append("states")
+    if _rows(doc.get("transitions") or [], TRANSITION_KEYS) != _rows(spec_transitions(), TRANSITION_KEYS):
+        out.append("transitions")
+    return out
+
+
+def _ensure_masters():
+    made = []
+    for state, (_doc_status, style) in STATES.items():
+        if not frappe.db.exists("Workflow State", state):
+            frappe.get_doc({"doctype": "Workflow State", "workflow_state_name": state, "style": style}).insert(
+                ignore_permissions=True
+            )
+            made.append(f"Workflow State {state}")
+    for action in ACTIONS:
+        if not frappe.db.exists("Workflow Action Master", action):
+            frappe.get_doc({"doctype": "Workflow Action Master", "workflow_action_name": action}).insert(
+                ignore_permissions=True
+            )
+            made.append(f"Workflow Action Master {action}")
+    return made
+
+
+def _ensure_confirmer_field():
+    """The hidden field the workflow writes. None when it is there as it must be (or made now), else what is wrong."""
+    name = frappe.db.get_value(
+        "Custom Field", {"dt": DOCTYPE, "fieldname": CONFIRMER_FIELD}, ["name", "fieldtype", "options"], as_dict=True
+    )
+    if name:
+        if (name.fieldtype, name.options) != ("Link", "User"):
+            return f"the Custom Field {name.name} is a {name.fieldtype} of {name.options}, not a Link to User"
+        return None
+    if frappe.get_meta(DOCTYPE).get_field(CONFIRMER_FIELD):
+        return f"{DOCTYPE} already has a field {CONFIRMER_FIELD} that is not this module's"
+    frappe.get_doc(
+        {
+            "doctype": "Custom Field",
+            "dt": DOCTYPE,
+            "fieldname": CONFIRMER_FIELD,
+            "label": CONFIRMER_LABEL,
+            "fieldtype": "Link",
+            "options": "User",
+            "hidden": 1,
+            "read_only": 1,
+            "no_copy": 1,
+            "print_hide": 1,
+            "report_hide": 1,
+            "insert_after": "status",
+        }
+    ).insert(ignore_permissions=True)
+    say(f"Custom Field {DOCTYPE}.{CONFIRMER_FIELD} made (hidden, read only, not copied)")
+    return None
+
+
+def assert_workflow():
+    """Make the Workflow record (and its masters and the confirmer field) as it must be; re-runnable. A new record is
+    made INACTIVE; the active box of a record that exists is never changed here. Returns True when the record is as
+    it must be, False when it refused (nothing of the workflow changed)."""
+    if not frappe.db.exists("DocType", DOCTYPE):
+        say(f"{DOCTYPE} is not installed on this site: nothing done")
+        return False
+    owner_type = frappe.db.get_value("Workflow", WORKFLOW, "document_type")
+    if owner_type and owner_type != DOCTYPE:
+        say(f"a Workflow named {WORKFLOW} exists for {owner_type}: it is not this module's; nothing done")
+        return False
+    wrong = _ensure_confirmer_field()
+    if wrong:
+        say(f"{wrong}: nothing more done")
+        return False
+    for line in _ensure_masters():
+        say(f"{line} made")
+    if not owner_type:
+        doc = frappe.get_doc({"doctype": "Workflow", **SPEC_FIELDS, "is_active": 0})
+        doc.set("states", spec_states())
+        doc.set("transitions", spec_transitions())
+        doc.insert(ignore_permissions=True)
+        say(f"Workflow {WORKFLOW} made, INACTIVE")
+        return True
+    doc = frappe.get_doc("Workflow", WORKFLOW)
+    what = differs(doc)
+    if not what:
+        say(f"Workflow {WORKFLOW} is as it must be: unchanged")
+        return True
+    doc.update(SPEC_FIELDS)
+    doc.set("states", spec_states())
+    doc.set("transitions", spec_transitions())
+    doc.save(ignore_permissions=True)  # is_active as it was
+    say(f"Workflow {WORKFLOW} put back as it must be ({', '.join(what)}); active box left at {int(doc.is_active)}")
+    return True
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# existing plans
+# ---------------------------------------------------------------------------------------------------------------
+
+MAPPING = ((0, DRAFT, DRAFT_STATES), (1, SUBMITTED, (SUBMITTED,)), (2, CANCELLED, (CANCELLED,)))
+WHERE = "where `docstatus` = %s and ifnull(`workflow_state`, '') not in ({})"
+
+
+def map_existing_plans():
+    """The state of each plan whose stored state does not fit its docstatus (empty included): a draft gets Draft, a
+    submitted plan Submitted, a cancelled one Cancelled. A plain UPDATE: no save, no validation, no hook, no Version,
+    `modified` untouched. A draft already in one of the waiting states keeps it. Returns {state: plans changed}."""
+    if not frappe.db.has_column(DOCTYPE, STATE_FIELD):
+        return {}
+    out = {}
+    for docstatus, state, keep in MAPPING:
+        where = WHERE.format(", ".join(["%s"] * len(keep)))
+        out[state] = frappe.db.sql(f"select count(*) from `tabProduction Plan` {where}", (docstatus, *keep))[0][0]
+        if out[state]:
+            frappe.db.sql(f"update `tabProduction Plan` set `workflow_state` = %s {where}", (state, docstatus, *keep))
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the commands
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _other_active():
+    return [
+        n
+        for n in frappe.get_all("Workflow", filters={"document_type": DOCTYPE, "is_active": 1}, pluck="name")
+        if n != WORKFLOW
+    ]
+
+
+def enable():
+    """Turn the workflow on: the record as it must be, the confirmers' rows, the box on, the plans mapped."""
+    other = _other_active()
+    if other:
+        say(
+            f"another workflow is active on {DOCTYPE} ({', '.join(other)}): nothing done; this module never replaces it"
+        )
+        return status()
+    if not assert_workflow():
+        return status()
+    perm_rows.grant(RIGHTS_KEY, DOCTYPE, CONFIRMER_RIGHTS, say=say)
+    doc = frappe.get_doc("Workflow", WORKFLOW)
+    if not doc.is_active:
+        doc.is_active = 1
+        doc.save(ignore_permissions=True)
+    mapped = map_existing_plans()
+    say(f"plans mapped by docstatus (rows changed): {mapped}")
+    frappe.clear_cache(doctype=DOCTYPE)
+    return status()
+
+
+def disable():
+    """Turn the workflow off: the box off, the confirmers' rows this module added taken back. The record, its masters
+    and the two hidden fields stay, inert; the plans keep their stored state."""
+    if frappe.db.exists("Workflow", WORKFLOW) and frappe.db.get_value("Workflow", WORKFLOW, "is_active"):
+        doc = frappe.get_doc("Workflow", WORKFLOW)
+        doc.is_active = 0
+        doc.save(ignore_permissions=True)
+    perm_rows.revoke(RIGHTS_KEY, say=say)
+    frappe.clear_cache(doctype=DOCTYPE)
+    return status()
+
+
+def status():
+    """Read only: what is in force, printed and returned."""
+    out = {
+        "workflow": bool(frappe.db.exists("Workflow", WORKFLOW)),
+        "active": bool(frappe.db.get_value("Workflow", WORKFLOW, "is_active")),
+        "active_on_production_plan": frappe.get_all(
+            "Workflow", filters={"document_type": DOCTYPE, "is_active": 1}, pluck="name"
+        ),
+        "active_on_work_order": frappe.get_all(
+            "Workflow", filters={"document_type": "Work Order", "is_active": 1}, pluck="name"
+        ),
+        "fields": [
+            f
+            for f in (STATE_FIELD, CONFIRMER_FIELD)
+            if frappe.db.exists("Custom Field", {"dt": DOCTYPE, "fieldname": f})
+        ],
+        "plans": [],
+        "rights_from": "Custom DocPerm"
+        if frappe.db.exists("Custom DocPerm", {"parent": DOCTYPE})
+        else "DocPerm (standard)",
+        "rights": frappe.get_all(
+            "Custom DocPerm",
+            filters={"parent": DOCTYPE, "role": ["in", [PLANNER, PRODUCTION, QUALITY, *EDITORS]], "permlevel": 0},
+            fields=["role", "read", "write", "create", "submit", "cancel"],
+        ),
+    }
+    if frappe.db.has_column(DOCTYPE, STATE_FIELD):
+        out["plans"] = frappe.db.sql(
+            f"select docstatus, ifnull(`{STATE_FIELD}`, ''), count(*) from `tabProduction Plan` group by 1, 2 order by 1, 2"
+        )
+    for key, value in out.items():
+        say(f"{key}: {value}")
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the hooks (each one does nothing while the switch is off)
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _refuse(text):
+    frappe.throw(text, WorkflowPermissionError, title=_(WORKFLOW))
+
+
+def before_insert(doc, method=None):
+    """An amended plan carries the cancelled original's state (no_copy is ignored on amend), which
+    `validate_workflow` would refuse on insert: it starts again from Draft, with no confirmation."""
+    if not is_on() or not doc.get("amended_from"):
+        return
+    doc.set(STATE_FIELD, None)
+    doc.set(CONFIRMER_FIELD, None)
+
+
+def before_validate(doc, method=None):
+    if not is_on():
+        return
+    before = doc.get_doc_before_save()
+    stored = before.get(STATE_FIELD) if before else None
+    new = doc.get(STATE_FIELD)
+    user = frappe.session.user
+    if getattr(doc, "_action", None) == "submit":
+        if stored != CONFIRMED or new != SUBMITTED:
+            _refuse(
+                _(
+                    "Production Plan {0} cannot be submitted from the state {1}. It is submitted only by the "
+                    "workflow action {2} from the state {3}, after the Production and the Quality confirmation."
+                ).format(doc.name, _(stored or DRAFT), _(SUBMIT), _(CONFIRMED))
+            )
+        return
+    stored_by = (before.get(CONFIRMER_FIELD) if before else None) or None
+    new_by = doc.get(CONFIRMER_FIELD) or None
+    moved = bool(before) and new != stored
+    by_production = moved and stored == AWAIT_PRODUCTION and new == AWAIT_QUALITY
+    by_send_back = moved and new == DRAFT
+    if (by_production and new_by != user) or (by_send_back and new_by is not None):
+        _refuse(_("{0} is set only by the confirmation workflow of the Production Plan.").format(_(CONFIRMER_LABEL)))
+    if new_by != stored_by and not (by_production or by_send_back):
+        _refuse(_("{0} is set only by the confirmation workflow of the Production Plan.").format(_(CONFIRMER_LABEL)))
+    if not moved:
+        return
+    if new in (AWAIT_QUALITY, CONFIRMED) and user == doc.get("owner"):
+        _refuse(_("You created Production Plan {0}: its confirmations must come from another user.").format(doc.name))
+    if new == CONFIRMED and user == stored_by:
+        _refuse(
+            _(
+                "You gave the Production confirmation of Production Plan {0}: the Quality confirmation must come "
+                "from another user."
+            ).format(doc.name)
+        )
+
+
+def before_cancel(doc, method=None):
+    """A cancelled plan's state is Cancelled (a standard cancel does not run the workflow's state step)."""
+    if is_on():
+        doc.set(STATE_FIELD, CANCELLED)
+
+
+def on_discard(doc, method=None):
+    """A discarded draft (docstatus 2 by a direct write) gets Cancelled too, without moving `modified`."""
+    if is_on():
+        doc.db_set(STATE_FIELD, CANCELLED, update_modified=False)
