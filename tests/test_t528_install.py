@@ -583,6 +583,42 @@ class TestExistingPlans(unittest.TestCase):
             [("Awaiting Quality", "u-prod")],
         )
 
+    def test_enable_reports_before_after_and_its_own_rows_truthfully(self):
+        # the real-site run: Frappe's Workflow.on_update maps the empty states first (its own UPDATE), so this
+        # module's own pass changes few rows; enable must print the states before and after, and its own count apart
+        sqlite = SqlitePlans(plans())
+        column = []  # the workflow_state column exists once Frappe's Workflow.on_update has made it
+        said = []
+        with (
+            RecordSite([WO_WORKFLOW]) as site,
+            mock.patch.object(W.perm_rows, "grant"),
+            mock.patch.object(W, "say", side_effect=said.append),
+        ):
+            frappe.db.sql.side_effect = sqlite.sql
+            frappe.db.has_column.side_effect = lambda dt, field: bool(column)
+            put = site.put
+
+            def put_and_on_update(doc, how):
+                put(doc, how)
+                if doc["doctype"] == "Workflow" and doc.get("name", doc.get("workflow_name")) == W.WORKFLOW:
+                    column.append(1)
+                    Workflow.update_default_workflow_status(FakeWorkflow())  # Frappe's own, on every save
+
+            site.put = put_and_on_update
+            out = W.enable()
+        self.assertEqual(out["plans_before_enable"], [(0, "", 10), (1, "", 8), (2, "", 3)])
+        self.assertEqual(out["plans_after_enable"], [(0, "Draft", 10), (1, "Submitted", 8), (2, "Cancelled", 3)])
+        # Frappe filled the 16 empty ones; this module's own pass: the waiting draft and the amended
+        # "Cancelled" draft back to Draft, the plan submitted in Awaiting Quality to Submitted
+        self.assertEqual(out["rows_changed_by_this_module"], {"Draft": 2, "Submitted": 1, "Cancelled": 0})
+        text = "\n".join(said)
+        self.assertIn("plans before enable (docstatus, state, plans): [(0, '', 10), (1, '', 8), (2, '', 3)]", text)
+        self.assertIn(
+            "plans after enable (docstatus, state, plans): [(0, 'Draft', 10), (1, 'Submitted', 8), (2, 'Cancelled', 3)]",
+            text,
+        )
+        self.assertIn("rows changed by this module's own pass: {'Draft': 2, 'Submitted': 1, 'Cancelled': 0}", text)
+
     def test_every_plan_gets_its_state_counted_and_modified_unchanged(self):
         before = plans()
         site, mapped, again = self.run_install(before)

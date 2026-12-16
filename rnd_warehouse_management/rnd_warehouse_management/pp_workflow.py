@@ -310,6 +310,13 @@ MAP_SQL = "update `tabProduction Plan` set `workflow_state` = %(state)s " + WHER
 STATUS_SQL = (
     "select docstatus, ifnull(`workflow_state`, ''), count(*) from `tabProduction Plan` group by 1, 2 order by 1, 2"
 )
+STATUS_NO_STATE_SQL = "select docstatus, '', count(*) from `tabProduction Plan` group by 1 order by 1"
+
+
+def plan_states():
+    """(docstatus, state, plans) of every plan; state '' where empty, and for all before the column exists."""
+    sql = STATUS_SQL if frappe.db.has_column(DOCTYPE, STATE_FIELD) else STATUS_NO_STATE_SQL
+    return [tuple(r) for r in frappe.db.sql(sql)]
 
 
 def map_existing_plans(reset_drafts=False):
@@ -411,6 +418,9 @@ def enable():
             f"another workflow is active on {DOCTYPE} ({', '.join(other)}): nothing done; this module never replaces it"
         )
         return status()
+    # counted before the Workflow record is made or switched on: Frappe's Workflow.on_update maps the EMPTY states by
+    # docstatus with its own UPDATE (update_default_workflow_status), before this module's own pass runs
+    before = plan_states()
     if not assert_workflow():
         return status()
     perm_rows.grant(RIGHTS_KEY, DOCTYPE, CONFIRMER_RIGHTS, say=say)
@@ -421,12 +431,18 @@ def enable():
         doc.is_active = 1
         doc.save(ignore_permissions=True)
     mapped = map_existing_plans(reset_drafts=not was_on)
+    after = plan_states()
+    say(f"plans before enable (docstatus, state, plans): {before}")
+    say(f"plans after enable (docstatus, state, plans): {after}")
     say(
-        f"plans mapped by docstatus (rows changed): {mapped}"
-        + ("" if was_on else "; every draft back to Draft, no confirmation kept")
+        f"rows changed by this module's own pass: {mapped}"
+        + ("" if was_on else " (every draft back to Draft, no confirmation kept)")
+        + "; empty states were filled first by Frappe's Workflow.on_update, counted only in before/after"
     )
     frappe.clear_cache(doctype=DOCTYPE)
-    return status()
+    out = status()
+    out.update(plans_before_enable=before, plans_after_enable=after, rows_changed_by_this_module=mapped)
+    return out
 
 
 def disable():
