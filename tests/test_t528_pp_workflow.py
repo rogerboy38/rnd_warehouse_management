@@ -512,6 +512,14 @@ class TestTheConfirmations(unittest.TestCase):
             self.assertIn("its confirmations must come from another user", str(caught.exception))
             self.assertEqual(s.row(name)["workflow_state"], "Awaiting Production")
 
+    def test_administrator_who_created_it_cannot_give_the_quality_confirmation(self):  # R18
+        with Site() as s:
+            name = s.add(owner="Administrator", state=W.AWAIT_QUALITY, by="u-prod")
+            with self.assertRaises(fw.WorkflowPermissionError) as caught:
+                s.act("Administrator", name, W.CONFIRM_QUALITY)
+            self.assertIn("its confirmations must come from another user", str(caught.exception))
+            self.assertEqual(s.row(name)["workflow_state"], "Awaiting Quality")
+
     def test_one_user_cannot_give_both_confirmations(self):
         with Site() as s:
             name = s.add(owner="u-planner")
@@ -694,6 +702,72 @@ ROUTES = {
     "server submit()": route_server,
     "server submit() under ignore_validate": route_server_ignore_validate,
 }
+
+
+def rest_put(name, data):
+    with mock.patch.object(rest_v1, "get_request_form_data", return_value=data):
+        return rest_v1.update_doc(W.DOCTYPE, name)
+
+
+class TestTheOwnerCannotBeRewritten(unittest.TestCase):
+    """B1: Frappe 16.17.5 does not protect `owner` on update. While the switch is on no save may change it, and the
+    creator check reads the stored owner (the second read's X1, X2 and the two-step variant)."""
+
+    def test_x1_one_put_with_a_forged_owner_is_refused(self):
+        with Site() as s:
+            name = s.add(owner="u-all", state=W.AWAIT_PRODUCTION)
+            s.as_user("u-all")
+            with self.assertRaises(fw.WorkflowPermissionError) as caught:
+                rest_put(name, {"workflow_state": W.AWAIT_QUALITY, W.CONFIRMER_FIELD: "u-all", "owner": "u-planner"})
+            self.assertIn("cannot be changed", str(caught.exception))
+            self.assertEqual(
+                (s.row(name)["workflow_state"], s.row(name)["owner"], s.row(name)[W.CONFIRMER_FIELD]),
+                (W.AWAIT_PRODUCTION, "u-all", None),
+            )
+
+    def test_x2_an_administrator_creator_neither(self):
+        with Site() as s:
+            name = s.add(owner="Administrator", state=W.AWAIT_PRODUCTION)
+            s.as_user("Administrator")
+            with self.assertRaises(fw.WorkflowPermissionError):
+                rest_put(
+                    name, {"workflow_state": W.AWAIT_QUALITY, W.CONFIRMER_FIELD: "Administrator", "owner": "u-planner"}
+                )
+            self.assertEqual(
+                (s.row(name)["workflow_state"], s.row(name)["owner"]), (W.AWAIT_PRODUCTION, "Administrator")
+            )
+
+    def test_two_steps_an_ordinary_save_of_the_owner_then_the_workflow_action(self):
+        for route in ("rest", "form"):
+            with self.subTest(route=route), Site() as s:
+                name = s.add(owner="u-all", state=W.AWAIT_PRODUCTION)
+                s.as_user("u-all")
+                with self.assertRaises(fw.WorkflowPermissionError) as caught:
+                    if route == "rest":
+                        rest_put(name, {"owner": "u-planner"})
+                    else:
+                        form_save.savedocs(json.dumps(dict(s.row(name), owner="u-planner", doctype=W.DOCTYPE)), "Save")
+                self.assertIn("cannot be changed", str(caught.exception))
+                self.assertEqual(s.row(name)["owner"], "u-all")
+                with self.assertRaises(frappe.ValidationError):
+                    s.act("u-all", name, W.CONFIRM_PRODUCTION)  # Frappe's own self-approval check and the hook
+                self.assertEqual(s.row(name)["workflow_state"], W.AWAIT_PRODUCTION)
+
+    def test_an_unchanged_owner_still_saves(self):
+        with Site() as s:
+            name = s.add(owner="u-planner", state=W.AWAIT_PRODUCTION)
+            s.as_user("u-planner")
+            rest_put(name, {"owner": "u-planner", "status": "Draft"})
+            form_save.savedocs(json.dumps(dict(s.row(name), doctype=W.DOCTYPE)), "Save")
+            s.act("u-prod", name, W.CONFIRM_PRODUCTION)
+            self.assertEqual((s.row(name)["workflow_state"], s.row(name)["owner"]), (W.AWAIT_QUALITY, "u-planner"))
+
+    def test_switch_off_the_owner_change_is_as_today(self):
+        with Site(active=False) as s:
+            name = s.add(owner="u-planner")
+            s.as_user("u-planner")
+            rest_put(name, {"owner": "u-planner2"})
+            self.assertEqual(s.row(name)["owner"], "u-planner2")
 
 
 class TestVersionsOnceTrackChangesIsOn(unittest.TestCase):
@@ -915,9 +989,26 @@ class TestAfterSubmitNothingChanges(unittest.TestCase):
             name = s.add(owner="u-planner", state=W.AWAIT_QUALITY, by="u-prod")
             s.as_user("u-planner")
             doc = frappe.get_doc(W.DOCTYPE, name)
-            doc.discard()
+            calls, modified_after_docstatus = [], []
+            real = Plan.db_set
+
+            def db_set(doc, *a, **k):
+                calls.append((a, k))
+                real(doc, *a, **k)
+                if a[:1] == ("docstatus",):
+                    modified_after_docstatus.append(s.row(name)["modified"])
+
+            with mock.patch.object(Plan, "db_set", db_set):
+                doc.discard()
             row = s.row(name)
             self.assertEqual((row["docstatus"], row["workflow_state"]), (2, "Cancelled"))
+            self.assertIn(((W.STATE_FIELD, W.CANCELLED), {"update_modified": False}), calls)  # R21
+            self.assertEqual(
+                [c for c in calls if c[0][:1] == (W.STATE_FIELD,)],
+                [((W.STATE_FIELD, W.CANCELLED), {"update_modified": False})],
+            )
+            # Frappe's discard moves `modified` once itself (db_set docstatus); the state write adds no second move
+            self.assertEqual(row["modified"], modified_after_docstatus[0])
 
 
 # ---------------------------------------------------------------------------------------------------------------

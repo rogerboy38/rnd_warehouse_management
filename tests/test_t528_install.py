@@ -296,6 +296,39 @@ class TestTheAsserter(unittest.TestCase):
             self.assertEqual(site.wf()["is_active"], 0)
             self.assertEqual(W.differs(Rec(site.wf())), [])
 
+    def test_enable_resets_the_drafts_only_when_the_switch_was_off(self):
+        # a disable/enable cycle keeps no confirmation; enable re-run while on keeps the ones given under the workflow
+        with (
+            RecordSite([WO_WORKFLOW]),
+            mock.patch.object(W.perm_rows, "grant"),
+            mock.patch.object(W.perm_rows, "revoke"),
+            mock.patch.object(W, "map_existing_plans", return_value={}) as mapping,
+        ):
+            W.enable()
+            W.enable()
+            W.disable()
+            W.enable()
+            self.assertEqual(
+                [c.kwargs for c in mapping.call_args_list],
+                [{"reset_drafts": True}, {"reset_drafts": False}, {"reset_drafts": True}],
+            )
+
+    def test_status_flags_a_box_ticked_or_unticked_in_the_desk(self):
+        with RecordSite([WO_WORKFLOW]) as site, mock.patch.object(W.perm_rows, "grant"):
+            W.assert_workflow()
+            self.assertIsNone(W.status()["box_and_rights_disagree"])  # off, no rights: agree
+            site.records[("Workflow", W.WORKFLOW)]["is_active"] = 1  # ticked in the desk, no enable
+            said = W.status()["box_and_rights_disagree"]
+            self.assertIn("active box and rights disagree", said)
+            self.assertIn("fails closed", said)
+            self.assertIn("use enable / disable", said)
+            site.defaults[W.RIGHTS_KEY] = json.dumps({"Production Plan": {"copied": [], "added": ["cdp-1"]}})
+            self.assertIsNone(W.status()["box_and_rights_disagree"])  # on, rights granted: agree
+            site.records[("Workflow", W.WORKFLOW)]["is_active"] = 0  # unticked in the desk, no disable
+            said = W.status()["box_and_rights_disagree"]
+            self.assertIn("active box and rights disagree", said)
+            self.assertIn("still in force", said)
+
     def test_the_rights_it_grants_are_read_and_write_for_the_two_confirming_roles_only(self):
         self.assertEqual(
             W.CONFIRMER_RIGHTS, (("Manufacturing Manager", ("read", "write")), ("Quality Manager", ("read", "write")))
@@ -404,9 +437,11 @@ class SqlitePlans:
     def __init__(self, rows):
         self.con = sqlite3.connect(":memory:")
         self.con.execute(
-            "create table `tabProduction Plan` (name text, docstatus int, workflow_state text, modified text)"
+            "create table `tabProduction Plan` (name text, docstatus int, workflow_state text, modified text,"
+            " amb_production_confirmed_by text)"
         )
-        self.con.executemany("insert into `tabProduction Plan` values (?, ?, ?, ?)", rows)
+        rows = [tuple(r) + (None,) * (5 - len(r)) for r in rows]
+        self.con.executemany("insert into `tabProduction Plan` values (?, ?, ?, ?, ?)", rows)
 
     def sql(self, query, values=()):
         if isinstance(values, dict):  # pymysql's named style; a tuple value becomes `(v1, v2, ...)`
@@ -494,6 +529,60 @@ class TestExistingPlans(unittest.TestCase):
             },
         )
 
+    def test_re_enable_every_draft_back_to_draft_and_no_confirmer_kept(self):
+        rows = [
+            ("PP-9999-001", 0, "Awaiting Production", "2026-01-01 08:00:00", None),
+            ("PP-9999-002", 0, "Awaiting Quality", "2026-01-02 08:00:00", "u-prod"),
+            ("PP-9999-003", 0, "Confirmed", "2026-01-03 08:00:00", "u-prod"),
+            ("PP-9999-004", 0, "Draft", "2026-01-04 08:00:00", "u-prod"),  # a confirmer written while off
+            ("PP-9999-005", 0, "Draft", "2026-01-05 08:00:00", None),  # nothing to do
+            ("PP-9999-006", 0, None, "2026-01-06 08:00:00", None),
+            ("PP-9999-007", 1, "Confirmed", "2026-01-07 08:00:00", "u-prod"),  # submitted while off
+            ("PP-9999-008", 1, "Submitted", "2026-01-08 08:00:00", "u-prod"),
+            ("PP-9999-009", 2, "Awaiting Quality", "2026-01-09 08:00:00", None),
+        ]
+        site = SqlitePlans(rows)
+        db = mock.MagicMock()
+        db.sql.side_effect = site.sql
+        db.has_column.return_value = True
+        with mock.patch.object(frappe, "db", db):
+            mapped = W.map_existing_plans(reset_drafts=True)
+            again = W.map_existing_plans(reset_drafts=True)
+        got = site.con.execute(
+            "select name, docstatus, workflow_state, modified, amb_production_confirmed_by from `tabProduction Plan`"
+            " order by name"
+        ).fetchall()
+        self.assertEqual(
+            [(n, ds, st, by) for n, ds, st, _m, by in got],
+            [
+                ("PP-9999-001", 0, "Draft", None),
+                ("PP-9999-002", 0, "Draft", None),
+                ("PP-9999-003", 0, "Draft", None),
+                ("PP-9999-004", 0, "Draft", None),
+                ("PP-9999-005", 0, "Draft", None),
+                ("PP-9999-006", 0, "Draft", None),
+                ("PP-9999-007", 1, "Submitted", "u-prod"),  # as now; the agent tells them apart by time
+                ("PP-9999-008", 1, "Submitted", "u-prod"),
+                ("PP-9999-009", 2, "Cancelled", None),
+            ],
+        )
+        self.assertEqual([m for *_x, m, _b in got], [r[3] for r in rows])  # `modified` untouched
+        self.assertEqual(mapped, {"Draft": 5, "Submitted": 1, "Cancelled": 1})  # the read-back counts them
+        self.assertEqual(again, {"Draft": 0, "Submitted": 0, "Cancelled": 0})
+
+    def test_without_the_reset_a_waiting_draft_keeps_its_state_and_confirmer(self):
+        rows = [("PP-9999-001", 0, "Awaiting Quality", "2026-01-01 08:00:00", "u-prod")]
+        site = SqlitePlans(rows)
+        db = mock.MagicMock()
+        db.sql.side_effect = site.sql
+        db.has_column.return_value = True
+        with mock.patch.object(frappe, "db", db):
+            self.assertEqual(W.map_existing_plans(), {"Draft": 0, "Submitted": 0, "Cancelled": 0})
+        self.assertEqual(
+            site.con.execute("select workflow_state, amb_production_confirmed_by from `tabProduction Plan`").fetchall(),
+            [("Awaiting Quality", "u-prod")],
+        )
+
     def test_every_plan_gets_its_state_counted_and_modified_unchanged(self):
         before = plans()
         site, mapped, again = self.run_install(before)
@@ -539,6 +628,33 @@ class TestTheConfirmersRowsOnTheProductionPlan(unittest.TestCase):
             self.assertEqual(len(site.rows("Production Plan")), len(site.standard["Production Plan"]) + 2)
             perm_rows.revoke(W.RIGHTS_KEY, **QUIET)
             self.assertEqual(site.rows("Production Plan"), [])  # back on the standard rows
+
+    def test_the_confirmer_rows_are_exactly_read_and_write_every_other_flag_0(self):
+        from test_t528_planner_rights import FLAGS
+
+        with PermSite() as site:
+            perm_rows.grant(W.RIGHTS_KEY, "Production Plan", W.CONFIRMER_RIGHTS, **QUIET)
+            for role in ("Manufacturing Manager", "Quality Manager"):
+                self.assertEqual(
+                    site.exact("Production Plan", role),
+                    [dict({f: 0 for f in FLAGS}, permlevel=0, if_owner=0, read=1, write=1)],
+                )
+
+    def test_an_existing_confirmer_row_gets_only_what_it_lacks_and_revoke_takes_only_that_back(self):
+        from test_t528_planner_rights import FLAGS
+
+        mine = dict(parent="Production Plan", role="Quality Manager", read=1, print=1)
+        with PermSite([mine]) as site:
+            perm_rows.grant(W.RIGHTS_KEY, "Production Plan", W.CONFIRMER_RIGHTS, **QUIET)
+            self.assertEqual(
+                site.exact("Production Plan", "Quality Manager"),
+                [dict({f: 0 for f in FLAGS}, permlevel=0, if_owner=0, read=1, write=1, print=1)],
+            )
+            perm_rows.revoke(W.RIGHTS_KEY, **QUIET)
+            self.assertEqual(
+                site.exact("Production Plan", "Quality Manager"),
+                [dict({f: 0 for f in FLAGS}, permlevel=0, if_owner=0, read=1, print=1)],
+            )
 
     def test_write_lands_on_the_new_row_not_on_an_if_owner_row_of_the_same_role(self):
         owner_row = dict(parent="Production Plan", role="Quality Manager", read=1, if_owner=1)

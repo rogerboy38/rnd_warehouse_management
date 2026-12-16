@@ -36,6 +36,13 @@ DEFAULTS_JSON = os.path.join(
 )
 
 FLAGS = perm_rows.FLAGS
+CUSTOM_DOCPERM_JSON = "/home/frappe/frappe-bench/apps/frappe/frappe/core/doctype/custom_docperm/custom_docperm.json"
+# what Document._set_defaults gives a Custom DocPerm saved without a flag: the DocType's REAL defaults (read 1, export 1)
+REAL_DEFAULTS = {
+    f["fieldname"]: int(f.get("default") or 0)
+    for f in json.load(open(CUSTOM_DOCPERM_JSON))["fields"]
+    if f["fieldtype"] == "Check"
+}
 
 
 def json_rows(path, doctype):
@@ -149,6 +156,9 @@ class PermSite:
             site = self["_site"]
             data = {k: v for k, v in self.items() if not k.startswith("_") and k not in ("__islocal", "doctype")}
             data.pop("name", None)
+            for f, v in REAL_DEFAULTS.items():  # Document._set_defaults
+                if data.get(f) is None:
+                    data[f] = v
             self["name"] = site._add(data)
             site.inserts += 1
             return self
@@ -214,6 +224,14 @@ class PermSite:
             p.stop()
         frappe.local.role_permissions, frappe.local.flags = self.saved_local
         return False
+
+    def exact(self, doctype, role):
+        """The level-0, if-owner-off rows of `role`: every flag."""
+        return [
+            {f: r[f] for f in ("permlevel", "if_owner", *FLAGS)}
+            for r in self.custom.values()
+            if r["parent"] == doctype and r["role"] == role and r["permlevel"] == 0 and r["if_owner"] == 0
+        ]
 
     def rows(self, doctype):
         return sorted(
@@ -281,6 +299,41 @@ class TestPlannerReadsTheTwoDocTypes(unittest.TestCase):
             self.assertEqual(site.rows("Sales Order"), once)
             self.assertIn(("Planeacion", 0, 0, ("read", "report", "print")), once)
             self.assertEqual(len([r for r in once if r[0] == "Planeacion"]), 1)
+
+    def test_the_planner_rows_are_exactly_read_every_other_flag_0(self):
+        for custom in ([], SO_CUSTOM):
+            with self.subTest(custom=bool(custom)), PermSite(custom) as site:
+                with mock.patch.object(PATCH, "say", lambda t: None):
+                    PATCH.execute()
+                for doctype in PATCH.DOCTYPES:
+                    self.assertEqual(
+                        site.exact(doctype, "Planeacion"),
+                        [dict({f: 0 for f in FLAGS}, permlevel=0, if_owner=0, read=1)],
+                    )
+                    self.assertEqual(site.effective(doctype, "Planeacion"), {"read"})
+
+    def test_the_harness_has_the_real_defaults_add_permission_alone_gives_export(self):
+        # why the flags are set exactly: Frappe's add_permission on its own makes a row with read AND export
+        self.assertEqual((REAL_DEFAULTS["read"], REAL_DEFAULTS["export"]), (1, 1))
+        with PermSite(SO_CUSTOM) as site:
+            perms.add_permission("Sales Order", "Planeacion", 0, "read")
+            self.assertEqual(site.effective("Sales Order", "Planeacion"), {"read", "export"})
+
+    def test_r22_an_existing_planner_row_without_read_gets_read_and_keeps_its_flags(self):
+        mine = dict(parent="Sales Order", role="Planeacion", read=0, report=1, print=1)
+        with PermSite([*SO_CUSTOM, mine]) as site, mock.patch.object(PATCH, "say", lambda t: None):
+            PATCH.execute()
+            self.assertEqual(
+                site.exact("Sales Order", "Planeacion"),
+                [dict({f: 0 for f in FLAGS}, permlevel=0, if_owner=0, read=1, report=1, print=1)],
+            )
+            PATCH.execute()  # idempotent
+            self.assertEqual(len(site.exact("Sales Order", "Planeacion")), 1)
+            PATCH.rollback()  # the read it added is taken back; the row and its own flags stay
+            self.assertEqual(
+                site.exact("Sales Order", "Planeacion"),
+                [dict({f: 0 for f in FLAGS}, permlevel=0, if_owner=0, report=1, print=1)],
+            )
 
     def test_rollback_removes_exactly_what_it_added(self):
         with PermSite(SO_CUSTOM) as site, mock.patch.object(PATCH, "say", lambda t: None):

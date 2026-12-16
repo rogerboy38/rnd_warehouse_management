@@ -37,3 +37,4 @@
 "{0} is set only by the confirmation workflow of the Production Plan.","{0} solo lo asigna el flujo de confirmación del Plan de Producción.",""
 "You created Production Plan {0}: its confirmations must come from another user.","Usted creó el Plan de Producción {0}: sus confirmaciones deben venir de otro usuario.",""
 "You gave the Production confirmation of Production Plan {0}: the Quality confirmation must come from another user.","Usted dio la confirmación de Producción del Plan de Producción {0}: la confirmación de Calidad debe venir de otro usuario.",""
+"The creator (owner) of Production Plan {0} cannot be changed.","El creador (propietario) del Plan de Producción {0} no se puede cambiar.",""

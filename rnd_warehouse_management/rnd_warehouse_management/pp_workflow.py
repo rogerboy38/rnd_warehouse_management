@@ -296,21 +296,38 @@ def assert_workflow():
 MAPPING = ((0, DRAFT, DRAFT_STATES), (1, SUBMITTED, (SUBMITTED,)), (2, CANCELLED, (CANCELLED,)))
 WHERE = "where `docstatus` = %(docstatus)s and ifnull(`workflow_state`, '') not in %(keep)s"
 COUNT_SQL = "select count(*) from `tabProduction Plan` " + WHERE
+# enable after the switch was off: every draft goes back to Draft with its confirmer emptied, so that no confirmation
+# survives a disable/enable cycle (a plan may have been changed, by anybody, while the switch was off)
+RESET_WHERE = (
+    "where `docstatus` = 0 and (ifnull(`workflow_state`, '') != %(state)s"
+    " or ifnull(`amb_production_confirmed_by`, '') != '')"
+)
+RESET_COUNT_SQL = "select count(*) from `tabProduction Plan` " + RESET_WHERE
+RESET_SQL = (
+    "update `tabProduction Plan` set `workflow_state` = %(state)s, `amb_production_confirmed_by` = NULL " + RESET_WHERE
+)
 MAP_SQL = "update `tabProduction Plan` set `workflow_state` = %(state)s " + WHERE
 STATUS_SQL = (
     "select docstatus, ifnull(`workflow_state`, ''), count(*) from `tabProduction Plan` group by 1, 2 order by 1, 2"
 )
 
 
-def map_existing_plans():
+def map_existing_plans(reset_drafts=False):
     """The state of each plan whose stored state does not fit its docstatus (empty included): a draft gets Draft, a
     submitted plan Submitted, a cancelled one Cancelled. A plain UPDATE: no save, no validation, no hook, no Version,
-    `modified` untouched. A draft already in one of the waiting states keeps it. Returns {state: plans changed}."""
+    `modified` untouched. Returns {state: plans changed}.
+    reset_drafts (enable, when the switch was off): EVERY draft not in Draft, or holding a confirmer, goes back to
+    Draft with the confirmer emptied. Without it (the switch was on already) a draft in a waiting state keeps it."""
     if not frappe.db.has_column(DOCTYPE, STATE_FIELD):
         return {}
     out = {}
     for docstatus, state, keep in MAPPING:
         values = {"docstatus": docstatus, "keep": keep, "state": state}
+        if docstatus == 0 and reset_drafts and frappe.db.has_column(DOCTYPE, CONFIRMER_FIELD):
+            out[state] = frappe.db.sql(RESET_COUNT_SQL, values)[0][0]
+            if out[state]:
+                frappe.db.sql(RESET_SQL, values)
+            continue
         out[state] = frappe.db.sql(COUNT_SQL, values)[0][0]
         if out[state]:
             frappe.db.sql(MAP_SQL, values)
@@ -399,11 +416,15 @@ def enable():
     perm_rows.grant(RIGHTS_KEY, DOCTYPE, CONFIRMER_RIGHTS, say=say)
     turn_on_track_changes()
     doc = frappe.get_doc("Workflow", WORKFLOW)
-    if not doc.is_active:
+    was_on = bool(doc.is_active)
+    if not was_on:
         doc.is_active = 1
         doc.save(ignore_permissions=True)
-    mapped = map_existing_plans()
-    say(f"plans mapped by docstatus (rows changed): {mapped}")
+    mapped = map_existing_plans(reset_drafts=not was_on)
+    say(
+        f"plans mapped by docstatus (rows changed): {mapped}"
+        + ("" if was_on else "; every draft back to Draft, no confirmation kept")
+    )
     frappe.clear_cache(doctype=DOCTYPE)
     return status()
 
@@ -419,6 +440,21 @@ def disable():
     turn_off_track_changes()
     frappe.clear_cache(doctype=DOCTYPE)
     return status()
+
+
+def _disagreement(active, granted):
+    """The box can be ticked in the desk; the rights follow only `enable` / `disable`. Only the commands are supported."""
+    if active and not granted:
+        return (
+            "active box and rights disagree: the box is ticked but `enable` did not grant the confirmers' rows, so "
+            "Production and Quality cannot confirm (fails closed); use enable / disable, not the box"
+        )
+    if granted and not active:
+        return (
+            "active box and rights disagree: the box is unticked but the confirmers' rows are still in force "
+            "(read and write on Production Plan); use enable / disable, not the box"
+        )
+    return None
 
 
 def status():
@@ -451,6 +487,7 @@ def status():
     }
     if frappe.db.has_column(DOCTYPE, STATE_FIELD):
         out["plans"] = frappe.db.sql(STATUS_SQL)
+    out["box_and_rights_disagree"] = _disagreement(out["active"], bool(perm_rows._load(RIGHTS_KEY)))
     for key, value in out.items():
         say(f"{key}: {value}")
     return out
@@ -478,6 +515,12 @@ def before_validate(doc, method=None):
     if not is_on():
         return
     before = doc.get_doc_before_save()
+    # Frappe does not protect `owner` on update (BaseDocument.update copies it, db_update writes it): a creator who
+    # rewrote it could pass the creator check, Frappe's has_approval_access included. While the switch is on, no save
+    # may change it; the creator check reads the STORED owner.
+    owner = before.get("owner") if before else doc.get("owner")
+    if before and doc.get("owner") != owner:
+        _refuse(_("The creator (owner) of Production Plan {0} cannot be changed.").format(doc.name))
     stored = before.get(STATE_FIELD) if before else None
     new = doc.get(STATE_FIELD)
     user = frappe.session.user
@@ -501,7 +544,7 @@ def before_validate(doc, method=None):
         _refuse(_("{0} is set only by the confirmation workflow of the Production Plan.").format(_(CONFIRMER_LABEL)))
     if not moved:
         return
-    if new in (AWAIT_QUALITY, CONFIRMED) and user == doc.get("owner"):
+    if new in (AWAIT_QUALITY, CONFIRMED) and user == owner:
         _refuse(_("You created Production Plan {0}: its confirmations must come from another user.").format(doc.name))
     if new == CONFIRMED and user == stored_by:
         _refuse(
