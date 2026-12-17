@@ -138,6 +138,9 @@ WATCHED_FIELDS = {
     "combine_items": "Consolidate Sales Order Items",
     "combine_sub_items": "Consolidate Sub Assembly Items",
     "sub_assembly_warehouse": "Sub Assembly Warehouse",
+    # ruling 79 (TASKS-537): copied onto every Work Order (project) / sets its company and default warehouses
+    "project": "Project",
+    "company": "Company",
 }
 WAITING = (AWAIT_PRODUCTION, AWAIT_QUALITY, CONFIRMED)
 TRACK_FILTERS = {"doc_type": DOCTYPE, "doctype_or_field": "DocType", "property": "track_changes"}

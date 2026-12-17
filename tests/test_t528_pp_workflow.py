@@ -95,7 +95,7 @@ def workflow_from_spec():
 
 
 # the watched switches and one watched table (Assembly Items) are stored too, for ruling 73 (TASKS-532)
-LINK_SWITCHES = ("for_warehouse", "sub_assembly_warehouse")
+LINK_SWITCHES = ("for_warehouse", "sub_assembly_warehouse", "project", "company")  # Link fields of WATCHED_FIELDS
 DATA_FIELDS = (
     ("name", "owner", "docstatus", "workflow_state", W.CONFIRMER_FIELD, "modified", "amended_from", "status")
     + tuple(W.WATCHED_FIELDS)
