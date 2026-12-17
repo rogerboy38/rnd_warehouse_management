@@ -439,6 +439,82 @@ def turn_off_track_changes():
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# Workflow Action rows (TASKS-537 item 2)
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def acting_roles(state):
+    """The roles that can act on a plan in `state`: the `allowed` of every transition out of it (this module's spec)."""
+    return sorted({t[3] for t in TRANSITIONS if t[0] == state})
+
+
+def tidy_workflow_actions(close_all=False):
+    """Every Open Workflow Action of a Production Plan made to name only roles that can act on it.
+
+    * a row whose state is not the plan's state any more (a send-back left by an earlier version, a plan reset or
+      mapped by `enable`, a plan gone), or every Open row when `close_all` (`disable`: nobody can act while the
+      workflow is off), is closed the way Frappe closes one (`update_completed_workflow_actions_using_role`: status
+      Completed, completed_by the user running the command, completed_by_role its first permitted role);
+    * a row of the plan's current state keeps its name, state and status; its permitted roles are made exactly
+      `acting_roles(state)`: a role that cannot act any more is RE-POINTED to a role that now can (the same child row,
+      only `role` written; the Quality Manager -> Quality Engineer swap), a role left over is removed, a role missing
+      is added. Re-pointing, not close-and-recreate: Frappe makes a row for a state only once per plan
+      (`is_workflow_action_already_created` counts Completed rows too), and completes an Open row when the actor
+      holds one of its permitted roles; so a re-pointed row is listed to the Quality Engineer and completed by her
+      action, as if made after the swap.
+    Nothing else in Workflow Action is written. Returns {"closed": [...], "repointed": [...], "removed": [...],
+    "added": [...]}."""
+    from frappe.query_builder import DocType
+    from frappe.workflow.doctype.workflow_action import workflow_action as wa
+
+    action, role_row, plan = DocType("Workflow Action"), DocType("Workflow Action Permitted Role"), DocType(DOCTYPE)
+    rows = (
+        frappe.qb.from_(action)
+        .select(action.name, action.reference_name, action.workflow_state)
+        .where((action.reference_doctype == DOCTYPE) & (action.status == "Open"))
+        .orderby(action.name)
+        .run(as_dict=True)
+    )
+    out = {"closed": [], "repointed": [], "removed": [], "added": []}
+    for row in rows:
+        found = frappe.qb.from_(plan).select(plan[STATE_FIELD]).where(plan.name == row.reference_name).run()
+        plan_state = found[0][0] if found else None
+        have = (
+            frappe.qb.from_(role_row)
+            .select(role_row.name, role_row.role)
+            .where((role_row.parent == row.name) & (role_row.parenttype == "Workflow Action"))
+            .orderby(role_row.role)
+            .orderby(role_row.name)
+            .run(as_dict=True)
+        )
+        if close_all or not found or plan_state != row.workflow_state:
+            first = have[0].role if have else None
+            wa.update_completed_workflow_actions_using_role(None, [frappe._dict(name=row.name, role=first)])
+            out["closed"].append(row.name)
+            continue
+        want = acting_roles(row.workflow_state)
+        held = {r.role for r in have}
+        stale = [r for r in have if r.role not in want]
+        missing = [role for role in want if role not in held]
+        for child, role in zip(stale, missing, strict=False):
+            frappe.qb.update(role_row).set(role_row.role, role).where(role_row.name == child.name).run()
+            out["repointed"].append((row.name, child.role, role))
+        for child in stale[len(missing) :]:
+            frappe.qb.from_(role_row).delete().where(role_row.name == child.name).run()
+            out["removed"].append((row.name, child.role))
+        for role in missing[len(stale) :]:
+            frappe.qb.into(role_row).columns(
+                role_row.name, role_row.parent, role_row.parenttype, role_row.parentfield, role_row.role
+            ).insert(frappe.generate_hash(length=10), row.name, "Workflow Action", "permitted_roles", role).run()
+            out["added"].append((row.name, role))
+    say(
+        f"Workflow Action: {len(out['closed'])} Open row(s) closed, {len(out['repointed'])} role(s) re-pointed, "
+        f"{len(out['removed'])} removed, {len(out['added'])} added"
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # the commands
 # ---------------------------------------------------------------------------------------------------------------
 
@@ -483,6 +559,7 @@ def enable():
         doc.is_active = 1
         doc.save(ignore_permissions=True)
     mapped = map_existing_plans(reset_drafts=not was_on)
+    actions = tidy_workflow_actions()
     after = plan_states()
     say(f"plans before enable (docstatus, state, plans): {before}")
     say(f"plans after enable (docstatus, state, plans): {after}")
@@ -493,7 +570,12 @@ def enable():
     )
     frappe.clear_cache(doctype=DOCTYPE)
     out = status()
-    out.update(plans_before_enable=before, plans_after_enable=after, rows_changed_by_this_module=mapped)
+    out.update(
+        plans_before_enable=before,
+        plans_after_enable=after,
+        rows_changed_by_this_module=mapped,
+        workflow_actions=actions,
+    )
     return out
 
 
@@ -501,12 +583,15 @@ def enable():
 def disable():
     """Turn the workflow off: the box off, the confirmers' rows and the Track Changes setter this module added taken
     back. The record, its masters and the two hidden fields stay, inert; the plans keep their stored state."""
-    if frappe.db.exists("Workflow", WORKFLOW) and frappe.db.get_value("Workflow", WORKFLOW, "is_active"):
+    was_on = bool(frappe.db.exists("Workflow", WORKFLOW) and frappe.db.get_value("Workflow", WORKFLOW, "is_active"))
+    if was_on:
         doc = frappe.get_doc("Workflow", WORKFLOW)
         doc.is_active = 0
         doc.save(ignore_permissions=True)
     perm_rows.revoke(RIGHTS_KEY, say=say)
     turn_off_track_changes()
+    if was_on:  # nobody can act while it is off: its Open rows closed (only when it was this module's, active)
+        tidy_workflow_actions(close_all=True)
     frappe.clear_cache(doctype=DOCTYPE)
     return status()
 
@@ -703,6 +788,11 @@ def on_update(doc, method=None):
     if not before:
         return
     stored = before.get(STATE_FIELD)
+    if stored in WAITING and doc.get(STATE_FIELD) == DRAFT:
+        # a send-back: Frappe's "*" on_update completes nothing when a Draft row exists already (always so once the
+        # plan was requested), so the source state's Open row would stay; closed as the reset closes it
+        close_open_actions(doc, stored)
+        return
     if stored not in WAITING or doc.get(STATE_FIELD) != stored:
         return  # not waiting, or the save is a workflow transition
     changed = watched_changes(before, doc)

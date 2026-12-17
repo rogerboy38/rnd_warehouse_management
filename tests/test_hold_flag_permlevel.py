@@ -171,7 +171,14 @@ class FakeSite:
 			site.defaults_cache = dict(site.defaults)       # frappe.defaults.clear_default drops it too
 
 		f.logger.return_value.warning.side_effect = site.log.append
-		f.db.get_value.side_effect = lambda dt, name, field: site.field_level
+		def get_value(dt, name, field, **kw):
+			if dt == "DefaultValue":	# perm_rows.stored_default (TASKS-537 item 6): the row, not the cache
+				assert name == {"parent": "__default", "defkey": name["defkey"]} and field == "defvalue"
+				return site.defaults.get(name["defkey"])
+			return site.field_level
+
+		f.db.get_value.side_effect = get_value
+		f.cache_manager.clear_defaults_cache.side_effect = lambda user=None: setattr(site, "defaults_cache", dict(site.defaults))
 		site.last_frappe = f
 		f.db.exists.side_effect = exists
 		f.get_all.side_effect = get_all
@@ -191,7 +198,8 @@ class FakeSite:
 			return True
 
 	def call(self, fn):
-		with mock.patch.object(P, "frappe", self.frappe()), mock.patch("frappe.permissions.setup_custom_perms", self.setup_custom_perms):
+		f = self.frappe()
+		with mock.patch.object(P, "frappe", f), mock.patch.object(P.perm_rows, "frappe", f), mock.patch("frappe.permissions.setup_custom_perms", self.setup_custom_perms):
 			return fn()
 
 	def migrate(self, new_code=True):

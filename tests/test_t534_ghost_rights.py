@@ -16,9 +16,11 @@ Run with `python -m pytest tests/test_t534_ghost_rights.py` from the repository 
 """
 
 import copy
+import datetime
 import importlib
 import json
 import os
+import re
 import sys
 import unittest
 from unittest import mock
@@ -27,6 +29,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import frappe  # noqa: E402
+from frappe.query_builder.utils import get_query_builder, patch_query_execute  # noqa: E402
 from test_t528_install import WO_WORKFLOW, FakeWorkflow, RecordSite, SqlitePlans, Workflow  # noqa: E402
 from test_t528_planner_rights import FLAGS, IG_JSON, MR_JSON, PP_JSON, PPA_JSON, PermSite  # noqa: E402
 
@@ -41,6 +44,16 @@ PERM_SAVE = PermSite.Doc.save
 OLD_RIGHTS = (("Manufacturing Manager", ("read", "write")), ("Quality Manager", ("read", "write")))  # 63837e7
 
 
+patch_query_execute()  # what frappe.init does: a query's run() goes to frappe.local.db.sql
+
+WA_DDL = """
+create table `tabWorkflow Action` (name text, reference_doctype text, reference_name text, workflow_state text,
+    status text, completed_by text, completed_by_role text, modified text, modified_by text, user text);
+create table `tabWorkflow Action Permitted Role` (name text, parent text, parenttype text, parentfield text,
+    role text);
+"""
+
+
 class Fault(Exception):
     pass
 
@@ -53,6 +66,7 @@ class GhostSite:
         self.rec = RecordSite(records)
         self.perm = PermSite(custom)
         self.sqlite = SqlitePlans(plans)
+        self.sqlite.con.executescript(WA_DDL)  # TASKS-537: Workflow Action and its permitted roles, in the same SQLite
         self.sqlite.con.commit()
         self.stored = {}  # tabDefaultValue, parent __default
         self.cache = None  # defaults::__default: None = not cached
@@ -80,7 +94,15 @@ class GhostSite:
         # the defaults cache is NOT touched: Database.rollback clears only value_cache
 
     def state(self):
-        return (self.snapshot(), self.sqlite.all())
+        return (self.snapshot(), self.sqlite.all(), self.actions())
+
+    def actions(self):
+        """Every Workflow Action row and its permitted roles, as stored."""
+        con = self.sqlite.con
+        return (
+            con.execute("select * from `tabWorkflow Action` order by name").fetchall(),
+            con.execute("select * from `tabWorkflow Action Permitted Role` order by parent, role, name").fetchall(),
+        )
 
     # --- the defaults, the way frappe/defaults.py does them
     def get_default(self, key, parent="__default"):  # frappe.db.get_default: get_defaults_for, from the cache
@@ -125,6 +147,13 @@ class GhostSite:
             return self.perm.get_value(dt, filters, fields, as_dict)
         return self.rec.get_value(dt, filters, fields, as_dict)
 
+    def set_value(self, dt, name, field, value=None, **k):  # frappe.db.set_value: one field of one record
+        if dt in PERM_DOCTYPES:
+            self.perm.custom[name][field] = value
+        else:
+            self.rec.find(dt, name)[field] = value
+        self.wrote("set_value", dt, name, field)
+
     def get_all(self, dt, *a, **k):
         return (self.perm if dt in PERM_DOCTYPES else self.rec).get_all(dt, *a, **k)
 
@@ -139,11 +168,33 @@ class GhostSite:
         (self.perm if dt in PERM_DOCTYPES else self.rec).delete_doc(dt, name, **k)
         self.wrote("delete", dt, name)
 
-    def sql(self, query, values=()):
-        out = self.sqlite.sql(query, values)
-        if query.lstrip().lower().startswith("update"):
-            self.wrote("sql update")
-        return out
+    def sql(self, query, values=(), as_dict=False, **k):
+        """frappe.db.sql (and frappe.qb's `run`, which calls it) on the SQLite tables; a write is counted."""
+        args = []
+        if isinstance(values, dict):  # pymysql's named style (frappe.qb's parameters); a tuple value is `(v1, ...)`
+
+            def put(m):
+                v = values[m.group(1)]
+                if isinstance(v, (tuple, list)):
+                    args.extend(v)
+                    return "(" + ", ".join("?" * len(v)) + ")"
+                args.append(v)
+                return "?"
+
+            query = re.sub(r"%\((\w+)\)s", put, query)
+        else:
+            args = [values] if isinstance(values, str) else list(values or ())
+            query = query.replace("%s", "?")
+        args = [str(a) if isinstance(a, datetime.datetime) else a for a in args]
+        cur = self.sqlite.con.execute(query, args)
+        rows = cur.fetchall() if cur.description else []
+        if as_dict and cur.description:
+            cols = [d[0] for d in cur.description]
+            rows = [frappe._dict(zip(cols, r, strict=True)) for r in rows]
+        verb = query.lstrip().split(None, 1)[0].lower()
+        if verb in ("update", "insert", "delete"):
+            self.wrote("sql " + verb)
+        return rows
 
     def wrap(self):
         """Once per site: every record write and every Custom DocPerm insert / save goes through `wrote`."""
@@ -181,13 +232,21 @@ class GhostSite:
         db.get_default.side_effect = self.get_default
         db.set_default.side_effect = self.set_default
         db.sql.side_effect = self.sql
+        db.set_value.side_effect = self.set_value
         db.has_column.return_value = True
         db.rollback.side_effect = self.rollback
+        db.format_datetime.side_effect = lambda v: str(v)  # frappe.qb writes a datetime value through it
         db.delete.side_effect = lambda dt, filters=None: self.wrote("delete", dt)
         self.saved_local = (getattr(frappe.local, "role_permissions", None), getattr(frappe.local, "flags", None))
         frappe.local.flags = frappe._dict()
         self.patchers = [
             mock.patch.object(frappe, "db", db),
+            mock.patch.object(frappe.local, "db", db, create=True),  # frappe.qb's run reads frappe.local.db
+            mock.patch.object(frappe.local, "qb", get_query_builder("mariadb"), create=True),
+            mock.patch.object(
+                frappe.local, "session", frappe._dict(user="Administrator"), create=True
+            ),  # bench execute
+            mock.patch("frappe.utils.data.get_system_timezone", return_value="UTC"),  # now_datetime reads it
             mock.patch.object(frappe, "get_all", side_effect=self.get_all),
             mock.patch.object(frappe, "new_doc", side_effect=self.new_doc),
             mock.patch.object(frappe, "get_doc", side_effect=self.get_doc),

@@ -28,6 +28,8 @@ import frappe
 import frappe.defaults
 from frappe.utils import cint
 
+from rnd_warehouse_management.rnd_warehouse_management import perm_rows
+
 DOCTYPE = "Warehouse"
 FIELD = "custom_qc_hold"
 EDIT_ROLES = ("Quality Manager", "System Manager")
@@ -62,13 +64,14 @@ def _rows(permlevel):
 	)
 
 
+@perm_rows.undo_on_fault  # TASKS-537 item 6: a fault rolls back AND drops the cached defaults, then re-raises
 def execute():
 	if not frappe.db.exists("DocType", DOCTYPE):
 		return
 	from frappe.permissions import setup_custom_perms
 
 	state = {"base_copied": False, "added": [], "upgraded": []}
-	prior = frappe.db.get_default(STATE_KEY)
+	prior = perm_rows.stored_default(STATE_KEY)   # the stored record, never the defaults cache (TASKS-537 item 6)
 	if prior:
 		state, wrong = _read_record(prior)
 		if wrong:
@@ -180,6 +183,7 @@ def _is_plain_copy(names):
 	return bool(names) and custom == standard
 
 
+@perm_rows.undo_on_fault
 def rollback():
 	"""The way back. It removes ONLY rows the patch itself made, known by the record the patch wrote in the site default
 	`rnd_hold_flag_docperms` (never "every Custom DocPerm row of Warehouse", TASKS-361 P-A):
@@ -188,7 +192,7 @@ def rollback():
 	    that copy, untouched. If a person has added or changed a row since, the copy stays: on its own, a hand-made
 	    row would replace the standard rows for everybody (a Custom DocPerm set shadows the standard one).
 	The Custom Field returns to permlevel 0 when the older code is migrated (its fixture says 0); this also sets it now."""
-	raw = frappe.db.get_default(STATE_KEY)
+	raw = perm_rows.stored_default(STATE_KEY)   # the stored record, never the defaults cache (TASKS-537 item 6)
 	if not raw:
 		_forget_patch()     # nothing of ours on the site; make sure a later migrate of this code runs the patch
 		return _nothing_recorded()
