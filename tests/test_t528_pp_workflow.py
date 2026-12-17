@@ -949,6 +949,20 @@ class TestNoSubmitWithoutTheConfirmation(unittest.TestCase):
             with self.assertRaises(fw.WorkflowPermissionError):
                 doc.submit()
 
+    def test_a_submit_naming_submitted_before_the_confirmation_is_refused_by_this_apps_check(self):
+        """Not only by Frappe's own transition check: the hook names the state it came from (ruling 81: only
+        Confirmed)."""
+        for state in (W.DRAFT, W.AWAIT_PRODUCTION):
+            with self.subTest(state=state), Site() as s:
+                name = self.seed(s, state)
+                s.as_user("u-planner")
+                doc = frappe.get_doc(W.DOCTYPE, name)
+                doc.workflow_state = W.SUBMITTED
+                with self.assertRaises(fw.WorkflowPermissionError) as caught:
+                    doc.submit()
+                self.assertIn(f"cannot be submitted from the state {state}", str(caught.exception))
+                self.assertEqual(s.row(name)["docstatus"], 0)
+
     def test_the_workflow_submit_after_the_confirmation_passes_and_only_for_the_planner(self):
         with Site() as s:
             name = s.to_confirmed()
