@@ -28,13 +28,14 @@ sys.path.insert(0, HERE)
 
 import frappe  # noqa: E402
 from test_t528_install import WO_WORKFLOW, FakeWorkflow, RecordSite, SqlitePlans, Workflow  # noqa: E402
-from test_t528_planner_rights import FLAGS, IG_JSON, MR_JSON, PP_JSON, PermSite  # noqa: E402
+from test_t528_planner_rights import FLAGS, IG_JSON, MR_JSON, PP_JSON, PPA_JSON, PermSite  # noqa: E402
 
 from rnd_warehouse_management.rnd_warehouse_management import perm_rows  # noqa: E402
 from rnd_warehouse_management.rnd_warehouse_management import pp_workflow as W  # noqa: E402
 
 PATCH1 = importlib.import_module("rnd_warehouse_management.patches.v2_4.planner_read_rights")
 PATCH2 = importlib.import_module("rnd_warehouse_management.patches.v2_4.planner_read_rights_2")
+PATCH3 = importlib.import_module("rnd_warehouse_management.patches.v2_4.planner_read_rights_3")
 PERM_DOCTYPES = {"Custom DocPerm", "DocPerm"}
 PERM_SAVE = PermSite.Doc.save
 OLD_RIGHTS = (("Manufacturing Manager", ("read", "write")), ("Quality Manager", ("read", "write")))  # 63837e7
@@ -201,6 +202,7 @@ class GhostSite:
             mock.patch.object(W, "say", lambda text: None),
             mock.patch.object(PATCH1, "say", lambda text: None),
             mock.patch.object(PATCH2, "say", lambda text: None),
+            mock.patch.object(PATCH3, "say", lambda text: None),
         ]
         for p in self.patchers:
             p.start()
@@ -271,7 +273,7 @@ class GhostCase(unittest.TestCase):
                 with site:
                     self.assertEqual(site.state(), before)  # the rollback undid every write
                     self.assertEqual(site.rollbacks, 1)
-                    for key in (W.RIGHTS_KEY, W.TRACK_KEY, PATCH1.KEY, PATCH2.KEY):  # no ghost in the cache
+                    for key in (W.RIGHTS_KEY, W.TRACK_KEY, PATCH1.KEY, PATCH2.KEY, PATCH3.KEY):  # no ghost in the cache
                         self.assertEqual(frappe.db.get_default(key), site.stored.get(key), key)
                     after(site)
 
@@ -422,7 +424,11 @@ class TestAFaultInDisable(GhostCase):
 
 def patch_cases():
     out = []
-    for patch, doctypes in ((PATCH1, ("Sales Order", "AMB Plan Work Order Defaults")), (PATCH2, PATCH2.DOCTYPES)):
+    for patch, doctypes in (
+        (PATCH1, ("Sales Order", "AMB Plan Work Order Defaults")),
+        (PATCH2, PATCH2.DOCTYPES),
+        (PATCH3, PATCH3.DOCTYPES),
+    ):
         out.append((patch, doctypes))
     return out
 
@@ -437,6 +443,7 @@ class TestAFaultInThePlannerPatches(GhostCase):
         )
 
     def test_execute_cut_at_every_write(self):
+        ran = []
         for patch, doctypes in patch_cases():
             if not all(d in PermSite().standard for d in doctypes):
                 continue
@@ -457,8 +464,11 @@ class TestAFaultInThePlannerPatches(GhostCase):
 
             with self.subTest(patch=patch.__name__):
                 self.check_every_cut(GhostSite, nothing, patch.execute, after)
+            ran.append(patch)
+        self.assertEqual(ran[-1:], [PATCH3] if os.path.exists(PPA_JSON) else ran[-1:])  # the plant patch was cut too
 
     def test_rollback_cut_at_every_write(self):
+        ran = []
         for patch, doctypes in patch_cases():
             if not all(d in PermSite().standard for d in doctypes):
                 continue
@@ -472,6 +482,8 @@ class TestAFaultInThePlannerPatches(GhostCase):
 
             with self.subTest(patch=patch.__name__):
                 self.check_every_cut(GhostSite, lambda site, patch=patch: patch.execute(), patch.rollback, after)
+            ran.append(patch)
+        self.assertEqual(ran[-1:], [PATCH3] if os.path.exists(PPA_JSON) else ran[-1:])  # the plant patch was cut too
 
 
 # ---------------------------------------------------------------------------------------------------------------

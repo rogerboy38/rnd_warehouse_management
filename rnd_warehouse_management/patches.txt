@@ -18,3 +18,5 @@ rnd_warehouse_management.patches.v2_4.hold_flag_permlevel
 rnd_warehouse_management.patches.v2_4.planner_read_rights
 # Planeacion reads Material Request and Item Group (TASKS-532 ruling 74; a patch of its own, add-only)
 rnd_warehouse_management.patches.v2_4.planner_read_rights_2
+# Planeacion reads Production Plant AMB (TASKS-534, the owner's "Add the read"; for W4 of ruling 77; add-only)
+rnd_warehouse_management.patches.v2_4.planner_read_rights_3

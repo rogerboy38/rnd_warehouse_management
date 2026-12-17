@@ -70,7 +70,7 @@ class TestShipping(unittest.TestCase):
 		# the Planeacion read rows of the plan audit come after the hold-flag patch (TASKS-528, owner's ruling point 1)
 		self.assertEqual(
 			list(parser["post_model_sync"]),
-			["rnd_warehouse_management.patches.v2_4.hold_flag_permlevel", "rnd_warehouse_management.patches.v2_4.planner_read_rights", "rnd_warehouse_management.patches.v2_4.planner_read_rights_2"],
+			["rnd_warehouse_management.patches.v2_4.hold_flag_permlevel", "rnd_warehouse_management.patches.v2_4.planner_read_rights", "rnd_warehouse_management.patches.v2_4.planner_read_rights_2", "rnd_warehouse_management.patches.v2_4.planner_read_rights_3"],
 		)
 		pre = list(parser["pre_model_sync"])
 		# TASKS-482d ruling 2: the 482 patch that empties the retired code fields is the sixth line before the sync

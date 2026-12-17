@@ -33,6 +33,9 @@ SO_JSON = ERP + "/selling/doctype/sales_order/sales_order.json"
 PP_JSON = ERP + "/manufacturing/doctype/production_plan/production_plan.json"
 MR_JSON = ERP + "/stock/doctype/material_request/material_request.json"  # TASKS-532 ruling 74
 IG_JSON = ERP + "/setup/doctype/item_group/item_group.json"
+PPA_JSON = (  # TASKS-534: the plant record W4 reads (amb_w_tds)
+    "/home/frappe/frappe-bench/apps/amb_w_tds/amb_w_tds/amb_w_tds/doctype/production_plant_amb/production_plant_amb.json"
+)
 DEFAULTS_JSON = os.path.join(
     APP, "rnd_warehouse_management", "doctype", "amb_plan_work_order_defaults", "amb_plan_work_order_defaults.json"
 )
@@ -76,6 +79,8 @@ class PermSite:
         "Manufacturing User",
         "Quality Manager",
         "Quality Engineer",
+        "RND Manager",
+        "System RND",
     }
 
     def __init__(self, custom=None):
@@ -84,7 +89,11 @@ class PermSite:
             self.standard["Sales Order"] = json_rows(SO_JSON, "Sales Order")
         if os.path.exists(PP_JSON):
             self.standard["Production Plan"] = json_rows(PP_JSON, "Production Plan")
-        for doctype, path in (("Material Request", MR_JSON), ("Item Group", IG_JSON)):
+        for doctype, path in (
+            ("Material Request", MR_JSON),
+            ("Item Group", IG_JSON),
+            ("Production Plant AMB", PPA_JSON),
+        ):
             if os.path.exists(path):
                 self.standard[doctype] = json_rows(path, doctype)
         self.standard["AMB Plan Work Order Defaults"] = json_rows(DEFAULTS_JSON, "AMB Plan Work Order Defaults")
