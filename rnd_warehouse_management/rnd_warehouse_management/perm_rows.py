@@ -16,9 +16,11 @@ Add-only: a row that already exists for the role (level 0, if-owner off) gets on
 nothing else: the copy of the standard rows only while what is left on the site is exactly that copy, untouched.
 """
 
+import functools
 import json
 
 import frappe
+import frappe.cache_manager
 import frappe.defaults
 from frappe.utils import cint
 
@@ -41,8 +43,41 @@ FLAGS = (
 )
 
 
+def stored_default(key):
+    """A global site default (parent `__default`) as STORED in tabDefaultValue, read from the database; never from
+    the defaults cache (`frappe.db.get_default` reads `defaults::__default` of the client cache, which a rollback does
+    not undo: `set_default` clears it, the next read refills it from the uncommitted row, and that copy outlives a
+    rollback). The first row by creation, as `get_defaults_for` orders them."""
+    return frappe.db.get_value(
+        "DefaultValue", {"parent": "__default", "defkey": key}, "defvalue", order_by="creation asc"
+    )
+
+
+def forget_cached_defaults():
+    """Drop the cached global defaults (Frappe 16.17.5 `frappe.cache_manager.clear_defaults_cache`, the call
+    `set_default` / `clear_default` make): the next reader loads them from the database again."""
+    frappe.cache_manager.clear_defaults_cache("__default")
+
+
+def undo_on_fault(fn):
+    """On any exception: roll the transaction back, drop the cached global defaults (the rollback does not), re-raise.
+    Without it a fault after a `set_default` leaves the database clean but the cache holding the record of rows that
+    were never kept."""
+
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except BaseException:
+            frappe.db.rollback()
+            forget_cached_defaults()
+            raise
+
+    return run
+
+
 def _load(key):
-    raw = frappe.db.get_default(key)
+    raw = stored_default(key)
     if not raw:
         return {}
     try:

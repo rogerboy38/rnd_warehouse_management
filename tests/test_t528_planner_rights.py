@@ -128,7 +128,10 @@ class PermSite:
             return any(self.match(r, filters) for r in self.custom.values())
         raise AssertionError(dt)
 
-    def get_value(self, dt, filters, fields=None, as_dict=False):
+    def get_value(self, dt, filters, fields=None, as_dict=False, **k):
+        if dt == "DefaultValue":  # perm_rows.stored_default: the stored global default, read from the database
+            assert filters["parent"] == "__default" and fields == "defvalue", (filters, fields)
+            return self.defaults.get(filters["defkey"])
         assert dt == "Custom DocPerm"
         found = [r for r in self.custom.values() if self.match(r, filters)]
         if not found:
@@ -217,6 +220,7 @@ class PermSite:
             mock.patch.object(frappe, "delete_doc", side_effect=self.delete_doc),
             mock.patch.object(frappe, "clear_cache", lambda **k: None),
             mock.patch.object(frappe, "msgprint", lambda *a, **k: None),
+            mock.patch("frappe.cache_manager.clear_defaults_cache", lambda user=None: None),
             mock.patch(
                 "frappe.defaults.clear_default", side_effect=lambda key=None, parent=None: self.defaults.pop(key, None)
             ),

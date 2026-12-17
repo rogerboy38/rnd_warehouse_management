@@ -393,7 +393,7 @@ def track_changes_on():
 def turn_on_track_changes():
     """Track Changes on, the framework's way (a Property Setter), when it is off and no setter of the site's own
     exists for it. A site's own setting (on, or a setter of its own saying off) is left as it is and not recorded."""
-    if frappe.db.get_default(TRACK_KEY):
+    if perm_rows.stored_default(TRACK_KEY):
         say("Track Changes: this module's setter is recorded already")
         return None
     own = frappe.db.get_value("Property Setter", TRACK_FILTERS, ["name", "value"], as_dict=True)
@@ -424,7 +424,7 @@ def turn_off_track_changes():
     """Remove exactly the setter `turn_on_track_changes` made (the value before it was off); nothing else."""
     import frappe.defaults
 
-    name = frappe.db.get_default(TRACK_KEY)
+    name = perm_rows.stored_default(TRACK_KEY)
     if not name:
         return None
     if frappe.db.exists("Property Setter", name):
@@ -448,6 +448,7 @@ def _other_active():
     ]
 
 
+@perm_rows.undo_on_fault
 def enable():
     """Turn the workflow on: the record as it must be, the confirmers' rows, Track Changes, the box on, the plans
     mapped."""
@@ -493,6 +494,7 @@ def enable():
     return out
 
 
+@perm_rows.undo_on_fault
 def disable():
     """Turn the workflow off: the box off, the confirmers' rows and the Track Changes setter this module added taken
     back. The record, its masters and the two hidden fields stay, inert; the plans keep their stored state."""
@@ -538,7 +540,7 @@ def status():
             if frappe.db.exists("Custom Field", {"dt": DOCTYPE, "fieldname": f})
         ],
         "track_changes": track_changes_on(),
-        "track_changes_setter_of_this_module": frappe.db.get_default(TRACK_KEY),
+        "track_changes_setter_of_this_module": perm_rows.stored_default(TRACK_KEY),
         "plans": [],
         "rights_from": "Custom DocPerm"
         if frappe.db.exists("Custom DocPerm", {"parent": DOCTYPE})

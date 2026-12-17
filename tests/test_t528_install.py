@@ -134,7 +134,10 @@ class RecordSite:
             return name in self.ROLES
         return bool(self.find(dt, name if name is not None else {}))
 
-    def get_value(self, dt, filters, fields=None, as_dict=False):
+    def get_value(self, dt, filters, fields=None, as_dict=False, **k):
+        if dt == "DefaultValue":  # perm_rows.stored_default: the stored global default, read from the database
+            assert filters["parent"] == "__default" and fields == "defvalue", (filters, fields)
+            return self.defaults.get(filters["defkey"])
         r = self.find(dt, filters)
         if not r:
             return None
@@ -191,6 +194,7 @@ class RecordSite:
             mock.patch.object(frappe, "get_all", side_effect=self.get_all),
             mock.patch.object(frappe, "get_meta", side_effect=self.meta),
             mock.patch.object(frappe, "clear_cache", lambda **k: None),
+            mock.patch("frappe.cache_manager.clear_defaults_cache", lambda user=None: None),
             mock.patch.object(W, "say", lambda text: None),
         ]
 

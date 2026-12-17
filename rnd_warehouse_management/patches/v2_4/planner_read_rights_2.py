@@ -27,6 +27,7 @@ def say(text):
     print(f"planner_read_rights_2: {text}")
 
 
+@perm_rows.undo_on_fault
 def execute():
     added = []
     for doctype in DOCTYPES:
@@ -35,6 +36,7 @@ def execute():
     return added
 
 
+@perm_rows.undo_on_fault
 def rollback():
     removed = perm_rows.revoke(KEY, say=say)
     frappe.db.delete("Patch Log", {"patch": PATCH_NAME})
