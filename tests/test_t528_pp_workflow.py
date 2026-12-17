@@ -55,15 +55,15 @@ USERS = {
     "u-planner2": {"Planeacion", "Manufacturing User"},
     "u-prod": {"Manufacturing Manager"},
     "u-prod2": {"Manufacturing Manager"},
-    "u-qual": {"Quality Engineer"},  # ruling 75
-    "u-qm": {"Quality Manager"},  # the Quality role up to 63837e7: confirms nothing now
+    "u-qual": {"Quality Engineer"},  # ruling 75's Quality role: confirms nothing since ruling 81
+    "u-qm": {"Quality Manager"},  # the Quality role up to 63837e7: confirms nothing
     "u-both": {"Manufacturing Manager", "Quality Engineer"},
     "u-all": {"Planeacion", "Manufacturing User", "Manufacturing Manager", "Quality Engineer"},
     "u-mfg": {"Manufacturing User"},  # today's ordinary holder of the plan's submit right
     "u-none": set(),
 }
 USERS["Administrator"] = set().union(*USERS.values()) | {"System Manager", "Administrator"}  # Frappe: every role
-NON_FINAL = (W.DRAFT, W.AWAIT_PRODUCTION, W.AWAIT_QUALITY, W.CONFIRMED)
+NON_FINAL = (W.DRAFT, W.AWAIT_PRODUCTION, W.CONFIRMED)
 
 
 def ident(text, *args, **kwargs):
@@ -465,11 +465,10 @@ class Site:
         self.as_user(user)
         return fw.apply_workflow(self.get_doc(W.DOCTYPE, name), action)
 
-    def to_confirmed(self, owner="u-planner", prod="u-prod", qual="u-qual"):
+    def to_confirmed(self, owner="u-planner", prod="u-prod"):
         name = self.add(owner=owner)
         self.act(owner, name, W.REQUEST)
         self.act(prod, name, W.CONFIRM_PRODUCTION)
-        self.act(qual, name, W.CONFIRM_QUALITY)
         return name
 
 
@@ -479,10 +478,12 @@ class Site:
 
 
 class TestTheRecord(unittest.TestCase):
-    def test_state_names_are_exactly_the_six_the_agent_reads(self):
-        self.assertEqual(
-            list(W.STATES), ["Draft", "Awaiting Production", "Awaiting Quality", "Confirmed", "Submitted", "Cancelled"]
-        )
+    def test_state_names_are_exactly_the_five_of_ruling_81(self):
+        self.assertEqual(list(W.STATES), ["Draft", "Awaiting Production", "Confirmed", "Submitted", "Cancelled"])
+        self.assertNotIn("Awaiting Quality", {r["state"] for r in W.spec_states()})
+        self.assertNotIn(
+            "Awaiting Quality", {r[k] for r in W.spec_transitions() for k in ("state", "next_state")}
+        )  # not reachable, not left from
 
     def test_draft_is_the_first_state_of_docstatus_0_and_each_state_has_its_docstatus(self):
         states = W.spec_states()
@@ -492,14 +493,24 @@ class TestTheRecord(unittest.TestCase):
             first.setdefault(r["doc_status"], r["state"])
         self.assertEqual(first, {"0": "Draft", "1": "Submitted", "2": "Cancelled"})
 
-    def test_order_production_first_then_quality(self):
-        t = {(r["state"], r["action"]): r for r in W.spec_transitions()}
-        self.assertEqual(t[("Draft", "Request Confirmation")]["next_state"], "Awaiting Production")
-        self.assertEqual(t[("Awaiting Production", "Confirm Production")]["allowed"], "Manufacturing Manager")
-        self.assertEqual(t[("Awaiting Production", "Confirm Production")]["next_state"], "Awaiting Quality")
-        self.assertEqual(t[("Awaiting Quality", "Confirm Quality")]["allowed"], "Quality Engineer")
-        self.assertEqual(t[("Awaiting Quality", "Confirm Quality")]["next_state"], "Confirmed")
-        self.assertEqual(t[("Confirmed", "Submit")]["next_state"], "Submitted")
+    def test_the_transitions_are_exactly_these(self):
+        self.assertEqual(
+            sorted((r["state"], r["action"], r["next_state"], r["allowed"]) for r in W.spec_transitions()),
+            sorted(
+                [
+                    ("Draft", "Request Confirmation", "Awaiting Production", "Planeacion"),
+                    ("Awaiting Production", "Confirm Production", "Confirmed", "Manufacturing Manager"),
+                    ("Confirmed", "Submit", "Submitted", "Planeacion"),
+                    ("Awaiting Production", "Send Back", "Draft", "Manufacturing Manager"),
+                    ("Confirmed", "Send Back", "Draft", "Manufacturing Manager"),
+                ]
+            ),
+        )
+        self.assertFalse([r for r in W.spec_transitions() if r["condition"]])  # no condition left (ruling 81)
+        self.assertEqual(
+            [r for r in W.spec_transitions() if r["next_state"] == "Submitted"],
+            [r for r in W.spec_transitions() if (r["state"], r["action"]) == ("Confirmed", "Submit")],
+        )  # the only submit
         self.assertEqual(
             {r["allowed"] for r in W.spec_transitions() if r["action"] in ("Request Confirmation", "Submit")},
             {"Planeacion"},
@@ -507,33 +518,32 @@ class TestTheRecord(unittest.TestCase):
 
     def test_self_approval_off_on_both_confirmations_on_for_the_planners_own_steps(self):
         for r in W.spec_transitions():
-            want = 0 if r["action"] in ("Confirm Production", "Confirm Quality") else 1
+            want = 0 if r["action"] == "Confirm Production" else 1
             self.assertEqual(r["allow_self_approval"], want, r)
 
-    def test_the_quality_confirmation_excludes_the_production_confirmer_by_condition(self):
-        (q,) = [r for r in W.spec_transitions() if r["action"] == "Confirm Quality"]
-        self.assertEqual(q["condition"], "doc.amb_production_confirmed_by != frappe.session.user")
+    def test_entering_confirmed_records_the_confirmer_and_draft_empties_it(self):
         by_state = {r["state"]: r for r in W.spec_states()}
         self.assertEqual(
-            (by_state["Awaiting Quality"]["update_field"], by_state["Awaiting Quality"]["update_value"]),
+            (by_state["Confirmed"]["update_field"], by_state["Confirmed"]["update_value"]),
             (W.CONFIRMER_FIELD, "frappe.session.user"),
         )
-        self.assertEqual(by_state["Awaiting Quality"]["evaluate_as_expression"], 1)
+        self.assertEqual(by_state["Confirmed"]["evaluate_as_expression"], 1)
         self.assertEqual(
             (by_state["Draft"]["update_field"], by_state["Draft"]["update_value"]), (W.CONFIRMER_FIELD, None)
         )
 
-    def test_send_back_from_every_waiting_state_by_production_or_quality(self):
+    def test_send_back_from_every_waiting_state_by_production_only(self):
         back = {(r["state"], r["allowed"]) for r in W.spec_transitions() if r["action"] == "Send Back"}
-        self.assertEqual(
-            back, {(s, role) for s in NON_FINAL[1:] for role in ("Manufacturing Manager", "Quality Engineer")}
-        )
+        self.assertEqual(back, {(s, "Manufacturing Manager") for s in NON_FINAL[1:]})
         self.assertTrue(all(r["next_state"] == "Draft" for r in W.spec_transitions() if r["action"] == "Send Back"))
 
     def test_no_transition_into_cancelled_so_the_standard_cancel_stays(self):
         self.assertNotIn("Cancelled", {r["next_state"] for r in W.spec_transitions()})
 
     def test_the_planner_edits_in_every_waiting_state_no_lock(self):
+        self.assertEqual(
+            list(dict.fromkeys(r["state"] for r in W.spec_states() if r["doc_status"] == "0")), list(NON_FINAL)
+        )
         for state in NON_FINAL:
             self.assertIn("Planeacion", {r["allow_edit"] for r in W.spec_states() if r["state"] == state})
 
@@ -555,9 +565,7 @@ class TestTheConfirmations(unittest.TestCase):
             self.assertEqual(s.row(name)[W.CONFIRMER_FIELD], "u-prod")
             s.act("u-planner", name, W.SUBMIT)
             self.assertEqual((s.row(name)["workflow_state"], s.row(name)["docstatus"]), ("Submitted", 1))
-            self.assertEqual(
-                [c[2] for c in s.comments], ["Awaiting Production", "Awaiting Quality", "Confirmed", "Submitted"]
-            )
+            self.assertEqual([c[2] for c in s.comments], ["Awaiting Production", "Confirmed", "Submitted"])
 
     def test_the_creator_cannot_confirm_even_with_every_role(self):
         with Site() as s:
@@ -566,11 +574,9 @@ class TestTheConfirmations(unittest.TestCase):
             with self.assertRaises(frappe.ValidationError) as caught:
                 s.act("u-all", name, W.CONFIRM_PRODUCTION)
             self.assertIn("Self approval is not allowed", str(caught.exception))  # Frappe's own allow_self_approval
+            self.assertEqual(s.row(name)["workflow_state"], "Awaiting Production")
             s.act("u-prod", name, W.CONFIRM_PRODUCTION)
-            with self.assertRaises(frappe.ValidationError) as caught:
-                s.act("u-all", name, W.CONFIRM_QUALITY)
-            self.assertIn("Self approval is not allowed", str(caught.exception))
-            self.assertEqual(s.row(name)["workflow_state"], "Awaiting Quality")
+            self.assertEqual(s.row(name)["workflow_state"], "Confirmed")
 
     def test_administrator_who_created_it_cannot_confirm_either(self):
         # has_approval_access lets Administrator through; the hook does not
@@ -578,83 +584,85 @@ class TestTheConfirmations(unittest.TestCase):
             name = s.add(owner="Administrator", state=W.AWAIT_PRODUCTION)
             with self.assertRaises(fw.WorkflowPermissionError) as caught:
                 s.act("Administrator", name, W.CONFIRM_PRODUCTION)
-            self.assertIn("its confirmations must come from another user", str(caught.exception))
+            self.assertIn("its confirmation must come from another user", str(caught.exception))
             self.assertEqual(s.row(name)["workflow_state"], "Awaiting Production")
 
-    def test_administrator_who_created_it_cannot_give_the_quality_confirmation(self):  # R18
+    def test_the_former_quality_roles_can_act_nowhere(self):
+        """Ruling 81: no state offers Quality Engineer or Quality Manager an action, Frappe refuses each action to
+        them, and Awaiting Quality is no state of the workflow. (This app gives them no right on the plan any more;
+        a site may give them read and write by its own rows, as here: still no action.)"""
         with Site() as s:
-            name = s.add(owner="Administrator", state=W.AWAIT_QUALITY, by="u-prod")
-            with self.assertRaises(fw.WorkflowPermissionError) as caught:
-                s.act("Administrator", name, W.CONFIRM_QUALITY)
-            self.assertIn("its confirmations must come from another user", str(caught.exception))
-            self.assertEqual(s.row(name)["workflow_state"], "Awaiting Quality")
+            for user in ("u-qual", "u-qm"):
+                s.as_user(user)
+                for ptype in ("read", "write"):
+                    with self.assertRaises(frappe.PermissionError):
+                        s.check(ptype)
+        site_rows = [frappe._dict(role=r, permlevel=0, if_owner=0, read=1, write=1) for r in W.FORMER_QUALITY]
+        for state in NON_FINAL:
+            for user in ("u-qual", "u-qm"):
+                with self.subTest(state=state, user=user), Site(extra_rows=self.confirmer_rows() + site_rows) as s:
+                    name = s.add(owner="u-planner", state=state, by="u-prod" if state == W.CONFIRMED else None)
+                    s.as_user(user)
+                    self.assertEqual(fw.get_transitions(s.get_doc(W.DOCTYPE, name)), [])
+                    for action in W.ACTIONS:
+                        with self.assertRaises(fw.WorkflowTransitionError):
+                            s.act(user, name, action)
+                    self.assertEqual(s.row(name)["workflow_state"], state)
 
-    def test_one_user_cannot_give_both_confirmations(self):
+    @staticmethod
+    def confirmer_rows():
+        return [frappe._dict(role=role, permlevel=0, if_owner=0, read=1, write=1) for role, _r in W.CONFIRMER_RIGHTS]
+
+    def test_one_user_may_confirm_and_send_back_and_confirm_again(self):
+        """The rule "one user cannot give both confirmations" is gone with the second confirmation."""
         with Site() as s:
             name = s.add(owner="u-planner")
             s.act("u-planner", name, W.REQUEST)
             s.act("u-both", name, W.CONFIRM_PRODUCTION)
-            s.as_user("u-both")
-            actions = [t["action"] for t in fw.get_transitions(s.get_doc(W.DOCTYPE, name))]
-            self.assertNotIn("Confirm Quality", actions)  # Frappe's condition hides it from the Production confirmer
-            with self.assertRaises(fw.WorkflowTransitionError):
-                s.act("u-both", name, W.CONFIRM_QUALITY)
-            s.act("u-qual", name, W.CONFIRM_QUALITY)
+            self.assertEqual((s.row(name)["workflow_state"], s.row(name)[W.CONFIRMER_FIELD]), ("Confirmed", "u-both"))
+            s.act("u-both", name, W.SEND_BACK)
+            s.act("u-planner", name, W.REQUEST)
+            s.act("u-both", name, W.CONFIRM_PRODUCTION)
             self.assertEqual(s.row(name)["workflow_state"], "Confirmed")
 
-    def test_one_user_twice_is_refused_by_the_hook_too_when_the_condition_is_gone(self):
-        wf = workflow_from_spec()
-        for t in wf.transitions:
-            t.condition = None
-        with Site(workflow=wf) as s:
-            name = s.add(owner="u-planner", state=W.AWAIT_QUALITY, by="u-both")
-            with self.assertRaises(fw.WorkflowPermissionError) as caught:
-                s.act("u-both", name, W.CONFIRM_QUALITY)
-            self.assertIn("the Quality confirmation must come from another user", str(caught.exception))
+    def test_a_plan_left_in_awaiting_quality_has_no_action_until_enable_moves_it(self):
+        """A plan left in the removed state (before `enable` ran again) is stranded: Frappe offers nobody an action."""
+        site_rows = [frappe._dict(role=r, permlevel=0, if_owner=0, read=1, write=1) for r in W.FORMER_QUALITY]
+        with Site(extra_rows=self.confirmer_rows() + site_rows) as s:
+            name = s.add(owner="u-planner", state=W.AWAIT_QUALITY, by="u-prod")
+            for user in ("u-planner", "u-prod", "u-qual", "u-qm"):
+                s.as_user(user)
+                self.assertEqual(fw.get_transitions(s.get_doc(W.DOCTYPE, name)), [])
 
-    def test_quality_cannot_confirm_before_production(self):
+    def test_production_cannot_skip_to_submitted_and_the_planner_cannot_confirm(self):
         with Site() as s:
-            name = s.add(owner="u-planner", state=W.AWAIT_PRODUCTION)
-            for action in (W.CONFIRM_QUALITY, W.CONFIRM_PRODUCTION):
+            name = s.add(owner="u-planner2", state=W.AWAIT_PRODUCTION)
+            for user in ("u-planner", "u-mfg"):
                 with self.assertRaises(fw.WorkflowTransitionError):
-                    s.act("u-qual", name, action)
+                    s.act(user, name, W.CONFIRM_PRODUCTION)
+            with self.assertRaises(fw.WorkflowTransitionError):
+                s.act("u-prod", name, W.SUBMIT)
             self.assertEqual(s.row(name)["workflow_state"], "Awaiting Production")
 
-    def test_production_cannot_take_the_quality_step_and_the_planner_neither(self):
-        with Site() as s:
-            name = s.add(owner="u-planner2", state=W.AWAIT_QUALITY, by="u-prod")
-            for user in ("u-prod2", "u-planner"):
-                with self.assertRaises(fw.WorkflowTransitionError):
-                    s.act(user, name, W.CONFIRM_QUALITY)
-
-    def test_a_send_back_clears_both_and_both_are_needed_again(self):
-        for sender, at in (
-            ("u-prod", W.AWAIT_PRODUCTION),
-            ("u-qual", W.AWAIT_QUALITY),
-            ("u-prod", W.CONFIRMED),
-            ("u-qual", W.CONFIRMED),
-        ):
-            with self.subTest(sender=sender, at=at), Site() as s:
+    def test_a_send_back_clears_the_confirmer_and_production_is_needed_again(self):
+        for at in (W.AWAIT_PRODUCTION, W.CONFIRMED):
+            with self.subTest(at=at), Site() as s:
                 name = s.add(owner="u-planner")
                 s.act("u-planner", name, W.REQUEST)
-                if at != W.AWAIT_PRODUCTION:
-                    s.act("u-prod", name, W.CONFIRM_PRODUCTION)
                 if at == W.CONFIRMED:
-                    s.act("u-qual", name, W.CONFIRM_QUALITY)
-                s.act(sender, name, W.SEND_BACK)
+                    s.act("u-prod", name, W.CONFIRM_PRODUCTION)
+                s.act("u-prod", name, W.SEND_BACK)
                 self.assertEqual((s.row(name)["workflow_state"], s.row(name)[W.CONFIRMER_FIELD]), ("Draft", None))
                 s.act("u-planner", name, W.REQUEST)
                 with self.assertRaises(fw.WorkflowTransitionError):
-                    s.act("u-qual", name, W.CONFIRM_QUALITY)  # Production first again
+                    s.act("u-planner", name, W.SUBMIT)  # Production first again
                 s.act("u-prod2", name, W.CONFIRM_PRODUCTION)
                 self.assertEqual(s.row(name)[W.CONFIRMER_FIELD], "u-prod2")
 
     def test_the_planner_may_edit_while_waiting(self):
         for state in NON_FINAL:
             with self.subTest(state=state), Site() as s:
-                name = s.add(
-                    owner="u-planner", state=state, by="u-prod" if state in (W.AWAIT_QUALITY, W.CONFIRMED) else None
-                )
+                name = s.add(owner="u-planner", state=state, by="u-prod" if state == W.CONFIRMED else None)
                 s.as_user("u-planner")
                 doc = s.get_doc(W.DOCTYPE, name)
                 doc.status = "Draft"  # any field the planner changes
@@ -663,10 +671,10 @@ class TestTheConfirmations(unittest.TestCase):
 
     def test_the_confirmer_field_cannot_be_written_by_hand(self):
         with Site() as s:
-            name = s.add(owner="u-planner", state=W.AWAIT_QUALITY, by="u-both")
+            name = s.add(owner="u-planner", state=W.CONFIRMED, by="u-both")
             s.as_user("u-both")
             doc = s.get_doc(W.DOCTYPE, name)
-            doc.set(W.CONFIRMER_FIELD, "u-prod")  # REST write by the Production confirmer, to confirm Quality next
+            doc.set(W.CONFIRMER_FIELD, "u-prod")  # REST write of another name as the confirmer
             with self.assertRaises(fw.WorkflowPermissionError):
                 doc.save()
             self.assertEqual(s.row(name)[W.CONFIRMER_FIELD], "u-both")
@@ -676,26 +684,24 @@ class TestTheConfirmations(unittest.TestCase):
             name = s.add(owner="u-planner", state=W.AWAIT_PRODUCTION)
             s.as_user("u-prod")
             doc = s.get_doc(W.DOCTYPE, name)
-            doc.workflow_state = W.AWAIT_QUALITY  # no confirmer: the Quality step could not tell who confirmed
+            doc.workflow_state = W.CONFIRMED  # no confirmer: nobody would know who confirmed
             with self.assertRaises(fw.WorkflowPermissionError):
                 doc.save()
             doc = s.get_doc(W.DOCTYPE, name)
-            doc.workflow_state = W.AWAIT_QUALITY
+            doc.workflow_state = W.CONFIRMED
             doc.set(W.CONFIRMER_FIELD, "u-prod")
             doc.save()  # the same as the action: Frappe checks the role, the hook the confirmer
-            self.assertEqual(s.row(name)["workflow_state"], "Awaiting Quality")
+            self.assertEqual(s.row(name)["workflow_state"], "Confirmed")
 
     def test_a_send_back_by_raw_save_must_clear_the_confirmer(self):
         with Site() as s:
-            name = s.add(owner="u-planner", state=W.AWAIT_QUALITY, by="u-prod")
-            s.as_user("u-qual")
+            name = s.add(owner="u-planner", state=W.CONFIRMED, by="u-prod")
+            s.as_user("u-prod2")
             doc = s.get_doc(W.DOCTYPE, name)
-            doc.workflow_state = W.DRAFT  # the confirmer kept: a later Quality step would still exclude only u-prod
+            doc.workflow_state = W.DRAFT  # the confirmer kept on a Draft plan
             with self.assertRaises(fw.WorkflowPermissionError):
                 doc.save()
-            self.assertEqual(
-                (s.row(name)["workflow_state"], s.row(name)[W.CONFIRMER_FIELD]), ("Awaiting Quality", "u-prod")
-            )
+            self.assertEqual((s.row(name)["workflow_state"], s.row(name)[W.CONFIRMER_FIELD]), ("Confirmed", "u-prod"))
 
     def test_a_raw_jump_of_state_is_refused_by_frappe(self):
         with Site() as s:
@@ -787,7 +793,7 @@ class TestTheOwnerCannotBeRewritten(unittest.TestCase):
             name = s.add(owner="u-all", state=W.AWAIT_PRODUCTION)
             s.as_user("u-all")
             with self.assertRaises(fw.WorkflowPermissionError) as caught:
-                rest_put(name, {"workflow_state": W.AWAIT_QUALITY, W.CONFIRMER_FIELD: "u-all", "owner": "u-planner"})
+                rest_put(name, {"workflow_state": W.CONFIRMED, W.CONFIRMER_FIELD: "u-all", "owner": "u-planner"})
             self.assertIn("cannot be changed", str(caught.exception))
             self.assertEqual(
                 (s.row(name)["workflow_state"], s.row(name)["owner"], s.row(name)[W.CONFIRMER_FIELD]),
@@ -800,7 +806,7 @@ class TestTheOwnerCannotBeRewritten(unittest.TestCase):
             s.as_user("Administrator")
             with self.assertRaises(fw.WorkflowPermissionError):
                 rest_put(
-                    name, {"workflow_state": W.AWAIT_QUALITY, W.CONFIRMER_FIELD: "Administrator", "owner": "u-planner"}
+                    name, {"workflow_state": W.CONFIRMED, W.CONFIRMER_FIELD: "Administrator", "owner": "u-planner"}
                 )
             self.assertEqual(
                 (s.row(name)["workflow_state"], s.row(name)["owner"]), (W.AWAIT_PRODUCTION, "Administrator")
@@ -829,7 +835,7 @@ class TestTheOwnerCannotBeRewritten(unittest.TestCase):
             rest_put(name, {"owner": "u-planner", "status": "Draft"})
             form_save.savedocs(json.dumps(dict(s.row(name), doctype=W.DOCTYPE)), "Save")
             s.act("u-prod", name, W.CONFIRM_PRODUCTION)
-            self.assertEqual((s.row(name)["workflow_state"], s.row(name)["owner"]), (W.AWAIT_QUALITY, "u-planner"))
+            self.assertEqual((s.row(name)["workflow_state"], s.row(name)["owner"]), (W.CONFIRMED, "u-planner"))
 
     def test_switch_off_the_owner_change_is_as_today(self):
         with Site(active=False) as s:
@@ -851,15 +857,13 @@ class TestVersionsOnceTrackChangesIsOn(unittest.TestCase):
             name = s.add(owner="u-planner")
             s.act("u-planner", name, W.REQUEST)
             s.act("u-prod", name, W.CONFIRM_PRODUCTION)
-            s.act("u-qual", name, W.CONFIRM_QUALITY)
-            s.act("u-qual", name, W.SEND_BACK)
+            s.act("u-prod2", name, W.SEND_BACK)
             self.assertEqual({(dt, n) for dt, n, _d in s.versions}, {(W.DOCTYPE, name)})
             self.assertEqual(
                 self.changed(s),
                 [
                     {"workflow_state": ("Draft", "Awaiting Production")},
-                    {"workflow_state": ("Awaiting Production", "Awaiting Quality"), W.CONFIRMER_FIELD: ("", "u-prod")},
-                    {"workflow_state": ("Awaiting Quality", "Confirmed")},
+                    {"workflow_state": ("Awaiting Production", "Confirmed"), W.CONFIRMER_FIELD: ("", "u-prod")},
                     {"workflow_state": ("Confirmed", "Draft"), W.CONFIRMER_FIELD: ("u-prod", "")},
                 ],
             )
@@ -889,13 +893,13 @@ class TestVersionsOnceTrackChangesIsOn(unittest.TestCase):
                 s.act("u-prod", name, W.CONFIRM_PRODUCTION)
             self.assertEqual(
                 [(c[1], c[2], c[3]) for c in s.comments],
-                [("Workflow", "es:Awaiting Production", "u-planner"), ("Workflow", "en:Awaiting Quality", "u-prod")],
+                [("Workflow", "es:Awaiting Production", "u-planner"), ("Workflow", "en:Confirmed", "u-prod")],
             )
 
 
-class TestNoSubmitWithoutBothConfirmations(unittest.TestCase):
+class TestNoSubmitWithoutTheConfirmation(unittest.TestCase):
     def seed(self, s, state):
-        by = "u-prod" if state in (W.AWAIT_QUALITY, W.CONFIRMED) else None
+        by = "u-prod" if state == W.CONFIRMED else None
         return s.add(owner="u-planner", state=state, by=by)
 
     def test_every_route_from_every_non_final_state_is_refused(self):
@@ -938,14 +942,14 @@ class TestNoSubmitWithoutBothConfirmations(unittest.TestCase):
 
     def test_the_direct_state_variant_is_stopped_by_frappe_itself(self):
         with Site(hooks_on=False) as s:
-            name = self.seed(s, W.AWAIT_QUALITY)
+            name = self.seed(s, W.AWAIT_PRODUCTION)
             s.as_user("u-planner")
             doc = frappe.get_doc(W.DOCTYPE, name)
             doc.workflow_state = W.SUBMITTED
             with self.assertRaises(fw.WorkflowPermissionError):
                 doc.submit()
 
-    def test_the_workflow_submit_after_both_confirmations_passes_and_only_for_the_planner(self):
+    def test_the_workflow_submit_after_the_confirmation_passes_and_only_for_the_planner(self):
         with Site() as s:
             name = s.to_confirmed()
             with self.assertRaises(fw.WorkflowTransitionError):
@@ -1056,7 +1060,7 @@ class TestAfterSubmitNothingChanges(unittest.TestCase):
 
     def test_a_discarded_draft_gets_cancelled_without_moving_modified(self):
         with Site() as s:
-            name = s.add(owner="u-planner", state=W.AWAIT_QUALITY, by="u-prod")
+            name = s.add(owner="u-planner", state=W.CONFIRMED, by="u-prod")
             s.as_user("u-planner")
             doc = frappe.get_doc(W.DOCTYPE, name)
             calls, modified_after_docstatus = [], []

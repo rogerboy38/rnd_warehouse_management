@@ -1,12 +1,13 @@
-"""TASKS-537 item 2: Workflow Action rows after the Quality Manager -> Quality Engineer swap, after a send-back, and
-across disable / enable.
+"""TASKS-537 item 2, reconciled with item 7 (ruling 81, TASKS-538): Workflow Action rows after a send-back, across
+disable / enable, and `tidy_workflow_actions` itself. (Up to item 2 alone `enable` re-pointed Quality Manager rows to
+Quality Engineer; ruling 81 leaves no Quality role to act, so a role that cannot act is removed instead: the
+enable-over-an-earlier-version cases are in test_t538_one_confirmation.)
 
 Two sites. The send-back runs on test_t528_pp_workflow's harness (Frappe 16.17.5's real `apply_workflow` and save;
 its Workflow Action rows in memory, closed by Frappe's own UPDATE replayed). `enable` / `disable` run on
 test_t534_ghost_rights' transactional site, whose Workflow Action tables are SQLite: `tidy_workflow_actions` runs
 its frappe.qb queries there, and so do Frappe's REAL `get_permission_query_conditions` (what a user's Workflow Action
-list shows), `update_completed_workflow_actions` (what an actor's transition completes) and
-`update_completed_workflow_actions_using_role`.
+list shows) and `update_completed_workflow_actions_using_role`.
 
 Run with `python -m pytest tests/test_t537_workflow_actions.py` from the repository root.
 """
@@ -23,7 +24,6 @@ import frappe  # noqa: E402
 from frappe.workflow.doctype.workflow_action import workflow_action as wa  # noqa: E402
 from test_t528_pp_workflow import Site  # noqa: E402
 from test_t528_planner_rights import PP_JSON  # noqa: E402
-from test_t532_install import OLD_RIGHTS, old_workflow  # noqa: E402
 from test_t532_reset_on_edit import Said, at, by_rest  # noqa: E402
 from test_t534_ghost_rights import GhostSite, run_with_fault  # noqa: E402
 
@@ -31,54 +31,52 @@ from rnd_warehouse_management.rnd_warehouse_management import perm_rows  # noqa:
 from rnd_warehouse_management.rnd_warehouse_management import pp_workflow as W  # noqa: E402
 
 QM, QE, MM, PL = "Quality Manager", "Quality Engineer", "Manufacturing Manager", "Planeacion"
-# the roles Frappe gave a row at 63837e7 (the transitions out of the state, Quality Manager where QE is now)
-OLD_ROLES = {W.DRAFT: [PL], W.AWAIT_PRODUCTION: [MM, QM], W.AWAIT_QUALITY: [MM, QM], W.CONFIRMED: [MM, PL, QM]}
 
 
-def plans_63837e7():
+def plans_now():
     return [
         ("PP-9999-001", 0, W.AWAIT_PRODUCTION, "2026-12-01 08:00:00", None),
-        ("PP-9999-002", 0, W.AWAIT_QUALITY, "2026-12-02 08:00:00", "u-prod"),
         ("PP-9999-003", 0, W.CONFIRMED, "2026-12-03 08:00:00", "u-prod"),
-        ("PP-9999-004", 0, W.DRAFT, "2026-12-04 08:00:00", None),  # sent back: its Awaiting Quality row left Open
+        ("PP-9999-004", 0, W.DRAFT, "2026-12-04 08:00:00", None),  # sent back: its Confirmed row left Open
         ("PP-9999-005", 1, W.SUBMITTED, "2026-12-05 08:00:00", "u-prod"),
     ]
 
 
-def seed_actions(site):
-    """The Workflow Action rows a 63837e7 site holds for those plans (Frappe's process_workflow_actions), plus rows
-    this module must not touch: Completed rows, and another DocType's Open row naming Quality Manager."""
-    rows = [
-        ("WA-01", W.DOCTYPE, "PP-9999-001", W.DRAFT, "Completed"),
-        ("WA-02", W.DOCTYPE, "PP-9999-001", W.AWAIT_PRODUCTION, "Open"),
-        ("WA-03", W.DOCTYPE, "PP-9999-002", W.AWAIT_QUALITY, "Open"),
-        ("WA-04", W.DOCTYPE, "PP-9999-003", W.CONFIRMED, "Open"),
-        ("WA-05", W.DOCTYPE, "PP-9999-004", W.AWAIT_QUALITY, "Open"),  # the send-back leftover
-        ("WA-06", W.DOCTYPE, "PP-9999-004", W.DRAFT, "Completed"),
-        ("WA-07", W.DOCTYPE, "PP-9999-005", W.CONFIRMED, "Completed"),
-        ("WA-08", "Quality Inspection", "QI-9999-001", "Pending", "Open"),
-    ]
+def add_action(site, name, ref, state, status, roles, doctype=W.DOCTYPE):
     con = site.sqlite.con
-    for name, dt, ref, state, status in rows:
+    con.execute(
+        "insert into `tabWorkflow Action` (name, reference_doctype, reference_name, workflow_state, status,"
+        " modified) values (?, ?, ?, ?, ?, '2026-12-01 08:00:00')",
+        (name, doctype, ref, state, status),
+    )
+    for i, role in enumerate(roles):
         con.execute(
-            "insert into `tabWorkflow Action` (name, reference_doctype, reference_name, workflow_state, status,"
-            " modified) values (?, ?, ?, ?, ?, '2026-12-01 08:00:00')",
-            (name, dt, ref, state, status),
+            "insert into `tabWorkflow Action Permitted Role` values (?, ?, 'Workflow Action', 'permitted_roles', ?)",
+            (f"{name}-r{i}", name, role),
         )
-        roles = OLD_ROLES.get(state, [QM]) if dt == W.DOCTYPE else [QM]
-        for i, role in enumerate(roles):
-            con.execute(
-                "insert into `tabWorkflow Action Permitted Role` values (?, ?, 'Workflow Action', 'permitted_roles', ?)",
-                (f"{name}-r{i}", name, role),
-            )
-    con.commit()
 
 
-def old_install(site):
-    """63837e7 enabled: its record (Quality Manager), its rows, its setter, the box on, the plans and their rows."""
-    perm_rows.grant(W.RIGHTS_KEY, W.DOCTYPE, OLD_RIGHTS, say=lambda t: None)
-    site.rec.records[("Workflow", W.WORKFLOW)] = old_workflow(active=1)
-    W.turn_on_track_changes()
+def seed_actions(site):
+    """The rows Frappe's process_workflow_actions made for those plans under this head's workflow, plus rows this
+    module must not touch: Completed rows, and another DocType's Open row."""
+    add_action(site, "WA-01", "PP-9999-001", W.DRAFT, "Completed", [PL])
+    add_action(site, "WA-02", "PP-9999-001", W.AWAIT_PRODUCTION, "Open", [MM])
+    add_action(site, "WA-04", "PP-9999-003", W.CONFIRMED, "Open", [MM, PL])
+    add_action(site, "WA-05", "PP-9999-004", W.CONFIRMED, "Open", [MM, PL])  # the send-back leftover
+    add_action(site, "WA-06", "PP-9999-004", W.DRAFT, "Completed", [PL])
+    add_action(site, "WA-07", "PP-9999-005", W.CONFIRMED, "Completed", [MM, PL])
+    add_action(site, "WA-08", "QI-9999-001", "Pending", "Open", [QE], doctype="Quality Inspection")
+    site.sqlite.con.commit()
+
+
+def installed(site):
+    """This head enabled, then its plans moved by its users (their states as in plans_now) and their rows."""
+    W.enable()  # from off: every draft to Draft
+    for name, _ds, state, _m, by in plans_now():
+        site.sqlite.con.execute(
+            "update `tabProduction Plan` set workflow_state = ?, amb_production_confirmed_by = ? where name = ?",
+            (state, by, name),
+        )
     seed_actions(site)
 
 
@@ -113,144 +111,76 @@ def plan_state(site, name):
     ).fetchone()[0]
 
 
-def enable_over_63837e7():
-    site = GhostSite(plans=plans_63837e7())
+def enabled_site():
+    site = GhostSite(plans=plans_now())
     with site:
-        old_install(site)
+        installed(site)
         site.commit()
         site.writes = []
-        before = site.actions()
-        W.enable()
-    return site, before
+    return site
 
 
 @unittest.skipUnless(os.path.exists(PP_JSON), "the bench's ERPNext source is not here")
-class TestEnableAfterTheSwap(unittest.TestCase):
+class TestTidy(unittest.TestCase):
     def test_the_roles_that_can_act(self):
         self.assertEqual(W.acting_roles(W.DRAFT), [PL])
-        self.assertEqual(W.acting_roles(W.AWAIT_PRODUCTION), [MM, QE])
-        self.assertEqual(W.acting_roles(W.AWAIT_QUALITY), [MM, QE])
-        self.assertEqual(W.acting_roles(W.CONFIRMED), [MM, PL, QE])
+        self.assertEqual(W.acting_roles(W.AWAIT_PRODUCTION), [MM])
+        self.assertEqual(W.acting_roles(W.AWAIT_QUALITY), [])  # ruling 81: no transition out of it
+        self.assertEqual(W.acting_roles(W.CONFIRMED), [MM, PL])
         self.assertEqual(W.acting_roles(W.SUBMITTED), [])
 
-    def test_open_rows_re_pointed_the_leftover_closed_nothing_else_changed(self):
-        site, before = enable_over_63837e7()
+    def test_a_leftover_row_is_closed_the_frappe_way_and_nothing_else_changes(self):
+        site = enabled_site()
         with site:
+            before = site.actions()
+            out = W.tidy_workflow_actions()
+            self.assertEqual(out, {"closed": ["WA-05"], "removed": []})
             self.assertEqual(
                 open_rows(site),
-                {
-                    "WA-02": ("PP-9999-001", W.AWAIT_PRODUCTION, [MM, QE]),
-                    "WA-03": ("PP-9999-002", W.AWAIT_QUALITY, [MM, QE]),
-                    "WA-04": ("PP-9999-003", W.CONFIRMED, [MM, PL, QE]),
-                },
+                {"WA-02": ("PP-9999-001", W.AWAIT_PRODUCTION, [MM]), "WA-04": ("PP-9999-003", W.CONFIRMED, [MM, PL])},
             )
-            # each Open row names exactly the roles that can act on its plan, in its plan's state
-            for name, (ref, state, roles) in open_rows(site).items():
-                self.assertEqual(plan_state(site, ref), state, name)
-                self.assertEqual(roles, W.acting_roles(state), name)
             rows_before, roles_before = before
             rows_after, roles_after = site.actions()
-            # the rows: only WA-05 changed (closed the Frappe way); every other column of every row as it was
             changed = {b[0]: (b, a) for b, a in zip(rows_before, rows_after, strict=True) if a != b}
             self.assertEqual(sorted(changed), ["WA-05"])
             b, a = changed["WA-05"]
             self.assertEqual((a[4], a[5], a[6]), ("Completed", "Administrator", MM))  # its first permitted role
             self.assertEqual((a[0], a[1], a[2], a[3]), (b[0], b[1], b[2], b[3]))
-            # the permitted roles: the same child rows, only `role` re-pointed from Quality Manager
-            names_before = {r[0]: r for r in roles_before}
-            names_after = {r[0]: r for r in roles_after}
-            self.assertEqual(sorted(names_before), sorted(names_after))
-            moved = {
-                n: (names_before[n][4], names_after[n][4]) for n in names_after if names_after[n] != names_before[n]
-            }
-            self.assertEqual(moved, {"WA-02-r1": (QM, QE), "WA-03-r1": (QM, QE), "WA-04-r2": (QM, QE)})
-            self.assertEqual(open_rows(site, "Quality Inspection"), {"WA-08": ("QI-9999-001", "Pending", [QM])})
+            self.assertEqual(roles_after, roles_before)  # no permitted role touched by closing
+            self.assertEqual(open_rows(site, "Quality Inspection"), {"WA-08": ("QI-9999-001", "Pending", [QE])})
 
-    def test_who_sees_what(self):
-        site, _before = enable_over_63837e7()
+    def test_a_role_that_cannot_act_is_removed_and_a_row_left_with_none_is_closed(self):
+        site = enabled_site()
         with site:
-            open_pp = {"WA-02", "WA-03", "WA-04"}
-            self.assertEqual(set(visible_to(site, [QE])) & open_pp, open_pp)  # the plans that waited across the swap
-            self.assertEqual(set(visible_to(site, [QM])), {"WA-08"})  # only the other DocType's row
-            self.assertEqual(set(visible_to(site, [MM])), open_pp)
-            self.assertEqual(set(visible_to(site, [PL])), {"WA-04"})
-
-    def test_the_quality_engineers_confirmation_completes_the_re_pointed_row_the_frappe_way(self):
-        site, _before = enable_over_63837e7()
-        transitions = [frappe._dict(allowed=t[3], next_state=t[2]) for t in W.TRANSITIONS]
-
-        def get_all(dt, fields=None, filters=None, pluck=None, **k):
-            assert dt == "Workflow Transition"
-            next_state = [f[2] for f in filters if f[0] == "next_state"][0]
-            return [t.allowed for t in transitions if t.next_state == next_state]
-
-        with (
-            site,
-            mock.patch.object(frappe, "get_all", side_effect=get_all),
-            mock.patch.object(frappe, "get_roles", return_value=[QE, "All"]),
-        ):
-            frappe.local.session.user = "u-qual"
-            doc = frappe._dict(doctype=W.DOCTYPE, name="PP-9999-002")
-            wa.update_completed_workflow_actions(doc, workflow=W.WORKFLOW, workflow_state=W.CONFIRMED)
+            add_action(site, "WA-X", "PP-9999-003", W.CONFIRMED, "Open", [PL, QE, "Stock User"])
+            add_action(site, "WA-Y", "PP-9999-001", W.AWAIT_PRODUCTION, "Open", [QM, QE])
+            out = W.tidy_workflow_actions()
+            self.assertEqual(sorted(out["removed"]), [("WA-X", QE), ("WA-X", "Stock User")])
+            self.assertEqual(sorted(out["closed"]), ["WA-05", "WA-Y"])
+            self.assertEqual(open_rows(site)["WA-X"], ("PP-9999-003", W.CONFIRMED, [PL]))
+            self.assertNotIn("WA-Y", open_rows(site))
             row = site.sqlite.con.execute(
-                "select status, completed_by, completed_by_role from `tabWorkflow Action` where name = 'WA-03'"
+                "select status, completed_by_role from `tabWorkflow Action` where name = 'WA-Y'"
             ).fetchone()
-            self.assertEqual(row, ("Completed", "u-qual", QE))
-
-    def test_without_the_re_point_the_quality_engineer_sees_none_and_quality_manager_keeps_them(self):
-        site = GhostSite(plans=plans_63837e7())
-        with site:
-            old_install(site)
-            self.assertFalse(set(visible_to(site, [QE])) & {"WA-02", "WA-03", "WA-04"})  # the site VM3 measured
-            self.assertTrue({"WA-02", "WA-03", "WA-04"} <= set(visible_to(site, [QM])))
-
-    def test_a_second_enable_changes_nothing(self):
-        site, _before = enable_over_63837e7()
-        with site:
-            once = site.actions()
-            site.writes = []
-            out = W.enable()
-            self.assertEqual(site.actions(), once)
-            self.assertEqual(out["workflow_actions"], {"closed": [], "repointed": [], "removed": [], "added": []})
-            self.assertEqual([w for w in site.writes if w[0].startswith("sql")], [])
-
-    def test_a_row_missing_a_role_gets_it_and_a_role_left_over_is_removed(self):
-        site = GhostSite(plans=plans_63837e7())
-        with site:
-            con = site.sqlite.con
-            con.execute(
-                "insert into `tabWorkflow Action` (name, reference_doctype, reference_name, workflow_state, status)"
-                " values ('WA-X', ?, 'PP-9999-003', ?, 'Open')",
-                (W.DOCTYPE, W.CONFIRMED),
-            )
-            for i, role in enumerate([PL, "Sales User", "Stock User"]):
-                con.execute(
-                    "insert into `tabWorkflow Action Permitted Role` values (?, 'WA-X', 'Workflow Action',"
-                    " 'permitted_roles', ?)",
-                    (f"x{i}", role),
-                )
+            self.assertEqual(row, ("Completed", QE))  # Frappe's way: the first permitted role it held
             out = W.tidy_workflow_actions()
-            self.assertEqual(open_rows(site)["WA-X"], ("PP-9999-003", W.CONFIRMED, [MM, PL, QE]))
-            self.assertEqual(sorted(out["repointed"]), [("WA-X", "Sales User", MM), ("WA-X", "Stock User", QE)])
-            con.execute("update `tabWorkflow Action Permitted Role` set role = 'Sales User' where name = 'x0'")
-            con.execute(
-                "insert into `tabWorkflow Action Permitted Role` values ('x9', 'WA-X', 'Workflow Action',"
-                " 'permitted_roles', 'Stock User')"
-            )
-            out = W.tidy_workflow_actions()
-            self.assertEqual(open_rows(site)["WA-X"], ("PP-9999-003", W.CONFIRMED, [MM, PL, QE]))
-            self.assertEqual(out["repointed"], [("WA-X", "Sales User", PL)])
-            self.assertEqual(out["removed"], [("WA-X", "Stock User")])
-            con.execute("delete from `tabWorkflow Action Permitted Role` where name = 'x1'")  # MM gone
-            out = W.tidy_workflow_actions()
-            self.assertEqual(out["added"], [("WA-X", MM)])
-            self.assertEqual(open_rows(site)["WA-X"], ("PP-9999-003", W.CONFIRMED, [MM, PL, QE]))
+            self.assertEqual(out, {"closed": [], "removed": []})  # a second run: nothing
+
+    def test_no_role_is_ever_added_or_re_pointed(self):
+        """Ruling 81: every role that acts now acted before, so nothing is ever missing; a row lacking one (made by
+        hand) keeps what it has."""
+        site = enabled_site()
+        with site:
+            add_action(site, "WA-Z", "PP-9999-003", W.CONFIRMED, "Open", [PL])
+            before = site.actions()[1]
+            W.tidy_workflow_actions()
+            self.assertEqual([r for r in site.actions()[1] if r[1] == "WA-Z"], [r for r in before if r[1] == "WA-Z"])
 
 
 @unittest.skipUnless(os.path.exists(PP_JSON), "the bench's ERPNext source is not here")
 class TestDisableAndReEnable(unittest.TestCase):
     def test_disable_closes_every_open_row_of_the_plans_only_and_re_enable_leaves_no_orphan(self):
-        site, _before = enable_over_63837e7()
+        site = enabled_site()
         with site:
             other_before = [r for r in site.actions()[0] if r[1] != W.DOCTYPE]
             roles_before = site.actions()[1]
@@ -260,60 +190,66 @@ class TestDisableAndReEnable(unittest.TestCase):
             self.assertEqual(site.actions()[1], roles_before)  # no permitted role touched by closing
             W.enable()  # the switch was off: the waiting drafts go back to Draft (map_existing_plans)
             self.assertEqual(open_rows(site), {})  # no orphan: nothing Open names a plan's old state
-            for name in ("PP-9999-001", "PP-9999-002", "PP-9999-003"):
+            for name in ("PP-9999-001", "PP-9999-003"):
                 self.assertEqual(plan_state(site, name), W.DRAFT)
 
     def test_disable_with_this_workflow_off_closes_nothing(self):
-        site = GhostSite(plans=plans_63837e7())
+        site = enabled_site()
         with site:
-            old_install(site)
             site.rec.records[("Workflow", W.WORKFLOW)]["is_active"] = 0
             before = site.actions()
             W.disable()
             self.assertEqual(site.actions(), before)
 
-    def test_enable_after_a_reset_by_the_new_enable_closes_the_rows_of_the_old_state(self):
-        site = GhostSite(plans=plans_63837e7())
+    def test_enable_after_being_off_closes_the_rows_of_the_old_states(self):
+        site = enabled_site()
         with site:
-            old_install(site)
-            site.rec.records[("Workflow", W.WORKFLOW)]["is_active"] = 0  # 63837e7 installed, switched off
+            site.rec.records[("Workflow", W.WORKFLOW)]["is_active"] = 0  # switched off by the box
+            perm_rows.revoke(W.RIGHTS_KEY, say=lambda t: None)
             W.enable()  # drafts back to Draft: their Open rows of the old states are orphans, closed
             self.assertEqual(open_rows(site), {})
 
 
 @unittest.skipUnless(os.path.exists(PP_JSON), "the bench's ERPNext source is not here")
 class TestAFaultLeavesTheRowsAsTheyWere(unittest.TestCase):
-    def test_enable_over_63837e7_cut_at_every_write(self):
-        probe, _before = enable_over_63837e7()
-        self.assertGreaterEqual(len([w for w in probe.writes if w == ("sql update",)]), 4)  # 1 close, 3 re-points
-        for k in range(1, len(probe.writes) + 1):
-            with self.subTest(cut_after_write=k):
-                site, before, raised = run_with_fault(
-                    lambda: GhostSite(plans=plans_63837e7()), old_install, W.enable, k
-                )
-                self.assertTrue(raised)
-                with site:
-                    self.assertEqual(site.state(), before)
-
     def test_disable_cut_at_every_write(self):
-        def prepare(site):
-            old_install(site)
-            W.enable()
-
-        site = GhostSite(plans=plans_63837e7())
+        site = GhostSite(plans=plans_now())
         with site:
-            prepare(site)
+            installed(site)
             site.commit()
             site.writes = []
             W.disable()
             total = len(site.writes)
+        self.assertGreaterEqual(total, 3)
         for k in range(1, total + 1):
             with self.subTest(cut_after_write=k):
-                site, before, raised = run_with_fault(lambda: GhostSite(plans=plans_63837e7()), prepare, W.disable, k)
+                site, before, raised = run_with_fault(lambda: GhostSite(plans=plans_now()), installed, W.disable, k)
                 self.assertTrue(raised)
                 with site:
                     self.assertEqual(site.state(), before)
                     self.assertEqual(len(open_rows(site)), 3)
+
+    def test_tidy_cut_at_every_write(self):
+        def prepare(site):
+            installed(site)
+            add_action(site, "WA-X", "PP-9999-003", W.CONFIRMED, "Open", [PL, QE])
+
+        site = GhostSite(plans=plans_now())
+        with site:
+            prepare(site)
+            site.commit()
+            site.writes = []
+            W.tidy_workflow_actions()
+            total = len(site.writes)
+        self.assertEqual(total, 2)  # one close, one role removed
+        for k in range(1, total + 1):
+            with self.subTest(cut_after_write=k):
+                site, before, raised = run_with_fault(
+                    lambda: GhostSite(plans=plans_now()), prepare, perm_rows.undo_on_fault(W.tidy_workflow_actions), k
+                )
+                self.assertTrue(raised)
+                with site:
+                    self.assertEqual(site.state(), before)
 
 
 class TestASendBackClosesTheSourceStatesRow(unittest.TestCase):
@@ -341,13 +277,13 @@ class TestASendBackClosesTheSourceStatesRow(unittest.TestCase):
                 reference_name="PP-9999-OTHER",
                 workflow_state=state,
                 status="Open",
-                roles={QE},
+                roles={MM},
             ),
         ]
 
-    def test_by_either_confirming_role_from_every_waiting_state(self):
-        for state in (W.AWAIT_PRODUCTION, W.AWAIT_QUALITY, W.CONFIRMED):
-            for user, role in (("u-prod", MM), ("u-qual", QE)):
+    def test_by_production_from_every_waiting_state(self):
+        for state in (W.AWAIT_PRODUCTION, W.CONFIRMED):
+            for user in ("u-prod", "u-prod2"):
                 with self.subTest(state=state, user=user), Site() as s:
                     name = at(s, state)
                     self.seed(s, name, state)
@@ -362,13 +298,13 @@ class TestASendBackClosesTheSourceStatesRow(unittest.TestCase):
 
     def test_a_forward_move_and_a_plain_save_do_not_close_it(self):
         with Site() as s:
-            name = at(s, W.AWAIT_QUALITY)
-            self.seed(s, name, W.AWAIT_QUALITY)
-            s.act("u-qual", name, W.CONFIRM_QUALITY)  # Frappe's own "*" hook completes it (not run here)
+            name = at(s, W.AWAIT_PRODUCTION)
+            self.seed(s, name, W.AWAIT_PRODUCTION)
+            s.act("u-prod", name, W.CONFIRM_PRODUCTION)  # Frappe's own "*" hook completes it (not run here)
             self.assertEqual(s.actions[1]["status"], "Open")
         with Site() as s:
-            name = at(s, W.AWAIT_QUALITY)
-            self.seed(s, name, W.AWAIT_QUALITY)
+            name = at(s, W.CONFIRMED)
+            self.seed(s, name, W.CONFIRMED)
             s.as_user("u-planner")
             with mock.patch.object(frappe, "msgprint", Said()):
                 frappe.get_doc(W.DOCTYPE, name).save()  # a save without a watched change: no reset, no close
@@ -379,8 +315,8 @@ class TestASendBackClosesTheSourceStatesRow(unittest.TestCase):
 
     def test_switch_off_a_send_back_closes_nothing(self):
         with Site(active=False) as s:
-            name = s.add(state=W.AWAIT_QUALITY)
-            self.seed(s, name, W.AWAIT_QUALITY)
+            name = s.add(state=W.CONFIRMED, by="u-prod")
+            self.seed(s, name, W.CONFIRMED)
             s.as_user("u-prod")
             doc = frappe.get_doc(W.DOCTYPE, name)
             doc.workflow_state = W.DRAFT

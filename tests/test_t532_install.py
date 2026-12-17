@@ -1,5 +1,5 @@
-"""TASKS-532 install side: ruling 75 (`enable` with Quality Engineer: refused without the role, and over an earlier
-63837e7 install that was enabled with Quality Manager) and ruling 74 (Planeacion reads Material Request and Item
+"""TASKS-532 install side: ruling 75 (`enable` over an earlier 63837e7 install that was enabled with Quality Manager;
+since ruling 81, TASKS-538, no Quality role is needed nor kept) and ruling 74 (Planeacion reads Material Request and Item
 Group: patch planner_read_rights_2). On the in-memory sites of test_t528_install (records) and
 test_t528_planner_rights (Frappe's real permission functions on a Custom DocPerm table with the real defaults).
 
@@ -20,6 +20,7 @@ sys.path.insert(0, HERE)
 import frappe  # noqa: E402
 from test_t528_install import WO_WORKFLOW, FakeWorkflow, RecordSite, SqlitePlans, Workflow  # noqa: E402
 from test_t528_planner_rights import APP, FLAGS, IG_JSON, MR_JSON, QUIET, SO_CUSTOM, PermSite  # noqa: E402
+from two_step_record import E12B11A_RIGHTS, two_step_record  # noqa: E402
 
 from rnd_warehouse_management.rnd_warehouse_management import perm_rows  # noqa: E402
 from rnd_warehouse_management.rnd_warehouse_management import pp_workflow as W  # noqa: E402
@@ -33,22 +34,14 @@ def exactly(**on):
     return [dict({f: 0 for f in FLAGS}, permlevel=0, if_owner=0, **on)]
 
 
-def old_workflow(active=1):
-    """The Workflow record as 63837e7's enable left it: Quality Manager on the Quality step and its send-back."""
-    swap = {"Quality Engineer": "Quality Manager"}
-    transitions = [dict(t, allowed=swap.get(t["allowed"], t["allowed"])) for t in W.spec_transitions()]
-    return {
-        "doctype": "Workflow",
-        "name": W.WORKFLOW,
-        **W.SPEC_FIELDS,
-        "is_active": active,
-        "states": W.spec_states(),
-        "transitions": transitions,
-    }
+def old_workflow(active=1, quality_role="Quality Manager"):
+    """The Workflow record as 63837e7's enable left it (Quality Manager on the Quality step and its send-back), or
+    e12b11a's (Quality Engineer)."""
+    return two_step_record(quality_role, active, W.WORKFLOW, W.SPEC_FIELDS)
 
 
 class TestEnableNeedsTheRoles(unittest.TestCase):
-    def test_without_quality_engineer_enable_refuses_and_changes_nothing(self):
+    def test_without_manufacturing_manager_enable_refuses_and_changes_nothing(self):
         said = []
         with (
             RecordSite([WO_WORKFLOW]) as site,
@@ -58,16 +51,16 @@ class TestEnableNeedsTheRoles(unittest.TestCase):
             mock.patch.object(W, "map_existing_plans") as mapping,
             mock.patch.object(W, "say", side_effect=said.append),
         ):
-            site.ROLES = RecordSite.ROLES - {"Quality Engineer"}
+            site.ROLES = RecordSite.ROLES - {"Manufacturing Manager"}
             W.enable()
             self.assertEqual(site.writes, [])  # no Workflow, no master, no Custom Field
             for step in (grant, take_back, track, mapping):
                 step.assert_not_called()
             self.assertEqual(site.defaults, {})
-        self.assertTrue(any("Quality Engineer do not exist on this site: nothing done" in t for t in said))
+        self.assertTrue(any("Manufacturing Manager do not exist on this site: nothing done" in t for t in said))
 
-    def test_the_roles_checked_are_the_planner_production_and_quality_engineer(self):
-        for missing in ("Planeacion", "Manufacturing Manager", "Quality Engineer"):
+    def test_the_roles_checked_are_the_planner_and_production(self):
+        for missing in ("Planeacion", "Manufacturing Manager"):
             with (
                 self.subTest(missing=missing),
                 RecordSite([WO_WORKFLOW]) as site,
@@ -76,41 +69,47 @@ class TestEnableNeedsTheRoles(unittest.TestCase):
                 site.ROLES = RecordSite.ROLES - {missing}
                 W.enable()
                 self.assertEqual(site.writes, [])
-        with RecordSite([WO_WORKFLOW]) as site, mock.patch.object(W.perm_rows, "grant"):
-            site.ROLES = RecordSite.ROLES - {"Quality Manager"}  # not needed any more
-            W.enable()
-            self.assertEqual(site.wf()["is_active"], 1)
+        for gone in ({"Quality Manager"}, {"Quality Engineer"}, {"Quality Manager", "Quality Engineer"}):
+            with (
+                self.subTest(gone=gone),
+                RecordSite([WO_WORKFLOW]) as site,
+                mock.patch.object(W.perm_rows, "grant"),
+            ):
+                site.ROLES = RecordSite.ROLES - gone  # not needed any more (ruling 81)
+                W.enable()
+                self.assertEqual(site.wf()["is_active"], 1)
 
 
 class TestReEnableOverAnEarlierInstall(unittest.TestCase):
-    """A site on 63837e7, enabled: Quality Manager rows recorded, the record with Quality Manager, a plan waiting in
-    Awaiting Quality. `enable` of this head moves it to Quality Engineer and nothing else."""
+    """A site on 63837e7 (Quality Manager) or e12b11a (Quality Engineer), enabled: the Quality rows recorded, the
+    two-step record, a plan waiting in Awaiting Quality. `enable` of this head (ruling 81) takes the Quality rows back,
+    puts the record right, and moves that plan to Confirmed."""
 
-    def test_the_rows_quality_manager_back_quality_engineer_exactly_manufacturing_manager_untouched(self):
-        with PermSite() as site:
-            perm_rows.grant(W.RIGHTS_KEY, "Production Plan", OLD_RIGHTS, **QUIET)  # what 63837e7's enable did
-            standard_copy = sorted(r for r in site.rows("Production Plan") if r[0] == "Manufacturing User")
-            mm_before = site.exact("Production Plan", "Manufacturing Manager")
-            mm_names = sorted(n for n, r in site.custom.items() if r["role"] == "Manufacturing Manager")
-            perm_rows.take_back_roles(
-                W.RIGHTS_KEY, "Production Plan", keep={"Manufacturing Manager", "Quality Engineer"}, **QUIET
-            )
-            perm_rows.grant(W.RIGHTS_KEY, "Production Plan", W.CONFIRMER_RIGHTS, **QUIET)
-            self.assertEqual(site.exact("Production Plan", "Quality Manager"), [])
-            self.assertEqual(site.exact("Production Plan", "Quality Engineer"), exactly(read=1, write=1))
-            self.assertEqual(site.exact("Production Plan", "Manufacturing Manager"), mm_before)
-            # the very same row: not taken back and made again
-            self.assertEqual(
-                sorted(n for n, r in site.custom.items() if r["role"] == "Manufacturing Manager"), mm_names
-            )
-            self.assertEqual(
-                sorted(r for r in site.rows("Production Plan") if r[0] == "Manufacturing User"), standard_copy
-            )
-            record = json.loads(site.defaults[W.RIGHTS_KEY])["Production Plan"]
-            roles = sorted(site.custom[n]["role"] for n in record["added"])
-            self.assertEqual(roles, ["Manufacturing Manager", "Quality Engineer"])
-            perm_rows.revoke(W.RIGHTS_KEY, **QUIET)  # disable afterwards: back on the standard rows
-            self.assertEqual(site.rows("Production Plan"), [])
+    def test_the_quality_rows_back_manufacturing_manager_untouched(self):
+        for old_rights in (OLD_RIGHTS, E12B11A_RIGHTS):
+            with self.subTest(quality=old_rights[1][0]), PermSite() as site:
+                self.check_take_back(site, old_rights)
+
+    def check_take_back(self, site, old_rights):
+        perm_rows.grant(W.RIGHTS_KEY, "Production Plan", old_rights, **QUIET)  # what the earlier enable did
+        standard_copy = sorted(r for r in site.rows("Production Plan") if r[0] == "Manufacturing User")
+        mm_before = site.exact("Production Plan", "Manufacturing Manager")
+        mm_names = sorted(n for n, r in site.custom.items() if r["role"] == "Manufacturing Manager")
+        perm_rows.take_back_roles(
+            W.RIGHTS_KEY, "Production Plan", keep={role for role, _r in W.CONFIRMER_RIGHTS}, **QUIET
+        )
+        perm_rows.grant(W.RIGHTS_KEY, "Production Plan", W.CONFIRMER_RIGHTS, **QUIET)
+        self.assertEqual(site.exact("Production Plan", "Quality Manager"), [])
+        self.assertEqual(site.exact("Production Plan", "Quality Engineer"), [])
+        self.assertEqual(site.exact("Production Plan", "Manufacturing Manager"), mm_before)
+        # the very same row: not taken back and made again
+        self.assertEqual(sorted(n for n, r in site.custom.items() if r["role"] == "Manufacturing Manager"), mm_names)
+        self.assertEqual(sorted(r for r in site.rows("Production Plan") if r[0] == "Manufacturing User"), standard_copy)
+        record = json.loads(site.defaults[W.RIGHTS_KEY])["Production Plan"]
+        roles = sorted(site.custom[n]["role"] for n in record["added"])
+        self.assertEqual(roles, ["Manufacturing Manager"])
+        perm_rows.revoke(W.RIGHTS_KEY, **QUIET)  # disable afterwards: back on the standard rows
+        self.assertEqual(site.rows("Production Plan"), [])
 
     def test_a_raised_quality_manager_row_loses_only_the_flag_the_earlier_grant_added(self):
         mine = dict(parent="Production Plan", role="Quality Manager", read=1, print=1)
@@ -118,7 +117,7 @@ class TestReEnableOverAnEarlierInstall(unittest.TestCase):
             perm_rows.grant(W.RIGHTS_KEY, "Production Plan", OLD_RIGHTS, **QUIET)  # raised write on her row
             self.assertEqual(site.exact("Production Plan", "Quality Manager"), exactly(read=1, write=1, print=1))
             perm_rows.take_back_roles(
-                W.RIGHTS_KEY, "Production Plan", keep={"Manufacturing Manager", "Quality Engineer"}, **QUIET
+                W.RIGHTS_KEY, "Production Plan", keep={role for role, _r in W.CONFIRMER_RIGHTS}, **QUIET
             )
             self.assertEqual(
                 site.exact("Production Plan", "Quality Manager"), exactly(read=1, print=1)
@@ -132,7 +131,12 @@ class TestReEnableOverAnEarlierInstall(unittest.TestCase):
             self.assertEqual(site.rows("Sales Order"), before)
             self.assertEqual(site.defaults, {})
 
-    def test_enable_puts_the_record_right_in_place_keeps_the_box_and_moves_no_plan(self):
+    def test_enable_puts_the_record_right_in_place_keeps_the_box_and_moves_awaiting_quality_to_confirmed(self):
+        for quality in ("Quality Manager", "Quality Engineer"):
+            with self.subTest(quality=quality):
+                self.check_enable(quality)
+
+    def check_enable(self, quality):
         rows = [
             ("PP-9999-001", 0, "Awaiting Quality", "2026-12-01 08:00:00", "u-prod"),
             ("PP-9999-002", 0, "Confirmed", "2026-12-02 08:00:00", "u-prod"),
@@ -142,7 +146,7 @@ class TestReEnableOverAnEarlierInstall(unittest.TestCase):
         sqlite = SqlitePlans(rows)
         calls = []
         with (
-            RecordSite([WO_WORKFLOW, old_workflow(active=1)]) as site,
+            RecordSite([WO_WORKFLOW, old_workflow(active=1, quality_role=quality)]) as site,
             mock.patch.object(W.perm_rows, "grant", side_effect=lambda *a, **k: calls.append(("grant", a[2]))),
             mock.patch.object(
                 W.perm_rows, "take_back_roles", side_effect=lambda *a, **k: calls.append(("take_back", k["keep"]))
@@ -161,20 +165,25 @@ class TestReEnableOverAnEarlierInstall(unittest.TestCase):
             site.put = put_and_on_update
             out = W.enable()
             wf = site.wf()
-            self.assertEqual(W.differs(frappe._dict(wf)), [])  # transitions now name Quality Engineer
+            self.assertEqual(W.differs(frappe._dict(wf)), [])  # one confirmation, no Quality role, no Awaiting Quality
+            self.assertNotIn(W.AWAIT_QUALITY, {r["state"] for r in wf["states"]})
+            self.assertFalse({t["allowed"] for t in wf["transitions"]} & set(W.FORMER_QUALITY))
             self.assertEqual(wf["is_active"], 1)
             self.assertEqual([w for w in site.writes if w[1] == "Workflow"], [("save", "Workflow", W.WORKFLOW)])
-            self.assertEqual(
-                calls,
-                [("take_back", {"Manufacturing Manager", "Quality Engineer"}), ("grant", W.CONFIRMER_RIGHTS)],
-            )
+            self.assertEqual(calls, [("take_back", {"Manufacturing Manager"}), ("grant", W.CONFIRMER_RIGHTS)])
         got = sqlite.con.execute(
             "select name, docstatus, workflow_state, modified, amb_production_confirmed_by from `tabProduction Plan`"
             " order by name"
         ).fetchall()
-        self.assertEqual(got, rows)  # the plan waiting in Awaiting Quality stays, its confirmer too; nothing moves
+        # the plan waiting in Awaiting Quality is Confirmed, `modified` and its confirmer kept; nothing else moves
+        self.assertEqual(got, [("PP-9999-001", 0, "Confirmed", "2026-12-01 08:00:00", "u-prod")] + rows[1:])
+        self.assertEqual(out["moved_from_awaiting_quality"], ["PP-9999-001"])
         self.assertEqual(out["rows_changed_by_this_module"], {"Draft": 0, "Submitted": 0, "Cancelled": 0})
-        self.assertEqual(out["plans_before_enable"], out["plans_after_enable"])
+        self.assertEqual(
+            out["plans_before_enable"],
+            [(0, "Awaiting Quality", 1), (0, "Confirmed", 1), (0, "Draft", 1), (1, "Submitted", 1)],
+        )
+        self.assertEqual(out["plans_after_enable"], [(0, "Confirmed", 2), (0, "Draft", 1), (1, "Submitted", 1)])
 
 
 @unittest.skipUnless(os.path.exists(MR_JSON) and os.path.exists(IG_JSON), "the bench's ERPNext source is not here")

@@ -58,7 +58,7 @@ class TestProjectAndCompanyAreWatched(unittest.TestCase):
 
     def test_a_change_after_a_confirmation_resets_by_every_route_in_every_waiting_state(self):
         for field in ("project", "company"):
-            for state in ("Awaiting Production", "Awaiting Quality", "Confirmed"):
+            for state in ("Awaiting Production", "Confirmed"):  # the waiting states of ruling 81
                 for label, route in ROUTES.items():
                     with self.subTest(field=field, state=state, route=label), Site() as s:
                         name = at(s, state)
@@ -71,7 +71,7 @@ class TestProjectAndCompanyAreWatched(unittest.TestCase):
                         self.assertEqual(row[field], NEW[field])
                         self.assertEqual(len(said.calls), 1)
                         label_en = {"project": "Project", "company": "Company"}[field]
-                        self.assertIn(f": {label_en} changed after a confirmation", str(said.calls[0][0]))
+                        self.assertIn(f": {label_en} changed after the confirmation", str(said.calls[0][0]))
 
     def test_the_same_change_on_a_draft_is_a_plain_edit(self):
         for field in ("project", "company"):
@@ -85,9 +85,9 @@ class TestProjectAndCompanyAreWatched(unittest.TestCase):
 
     def test_inside_a_save_that_changes_the_state_it_is_refused(self):
         moves = (
-            (W.AWAIT_PRODUCTION, "u-prod", {"workflow_state": W.AWAIT_QUALITY, W.CONFIRMER_FIELD: "u-prod"}),
-            (W.AWAIT_QUALITY, "u-qual", {"workflow_state": W.CONFIRMED}),
+            (W.AWAIT_PRODUCTION, "u-prod", {"workflow_state": W.CONFIRMED, W.CONFIRMER_FIELD: "u-prod"}),
             (W.CONFIRMED, "u-planner", {"workflow_state": W.SUBMITTED, "docstatus": 1}),
+            (W.AWAIT_PRODUCTION, "u-prod", {"workflow_state": W.DRAFT, W.CONFIRMER_FIELD: None}),  # a send-back
             (W.CONFIRMED, "u-prod", {"workflow_state": W.DRAFT, W.CONFIRMER_FIELD: None}),  # a send-back
         )
         for field in ("project", "company"):

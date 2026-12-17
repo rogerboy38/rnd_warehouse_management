@@ -354,7 +354,7 @@ def old_install(site):
     site.rec.records[("Workflow", W.WORKFLOW)]["is_active"] = 1
 
 
-def assert_true_status_and_exact_second_enable(test, site, keep_roles=("Manufacturing Manager", "Quality Engineer")):
+def assert_true_status_and_exact_second_enable(test, site, keep_roles=("Manufacturing Manager",)):
     out = W.status()
     rights = site.record(W.RIGHTS_KEY)
     test.assertEqual(out["track_changes_setter_of_this_module"], site.stored.get(W.TRACK_KEY))
@@ -591,13 +591,13 @@ class TestTheReadsFollowTheDatabaseNotTheCache(unittest.TestCase):
         site = self.ghost(
             old_install,
             lambda: perm_rows.take_back_roles(
-                W.RIGHTS_KEY, W.DOCTYPE, keep={"Manufacturing Manager", "Quality Engineer"}, say=lambda t: None
+                W.RIGHTS_KEY, W.DOCTYPE, keep={"Manufacturing Manager"}, say=lambda t: None
             ),
         )
         with site:
             site.cache = {}  # the ghost: the cache says nothing recorded
             removed = perm_rows.take_back_roles(
-                W.RIGHTS_KEY, W.DOCTYPE, keep={"Manufacturing Manager", "Quality Engineer"}, say=lambda t: None
+                W.RIGHTS_KEY, W.DOCTYPE, keep={"Manufacturing Manager"}, say=lambda t: None
             )
             self.assertEqual(removed, 1)
             self.assertEqual([r for r in site.perm.custom.values() if r["role"] == "Quality Manager"], [])

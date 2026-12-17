@@ -339,10 +339,9 @@ class TestTheAsserter(unittest.TestCase):
             self.assertIn("active box and rights disagree", said)
             self.assertIn("still in force", said)
 
-    def test_the_rights_it_grants_are_read_and_write_for_the_two_confirming_roles_only(self):
-        self.assertEqual(
-            W.CONFIRMER_RIGHTS, (("Manufacturing Manager", ("read", "write")), ("Quality Engineer", ("read", "write")))
-        )
+    def test_the_rights_it_grants_are_read_and_write_for_the_confirming_role_only(self):
+        # ruling 81: Production alone confirms; no Quality right on the plan from this app
+        self.assertEqual(W.CONFIRMER_RIGHTS, (("Manufacturing Manager", ("read", "write")),))
 
 
 TRACK = {"doc_type": "Production Plan", "doctype_or_field": "DocType", "property": "track_changes"}
@@ -483,7 +482,7 @@ def plans():
         (0, "", 1),
         (1, None, 5),
         (2, None, 3),
-        (0, "Awaiting Quality", 1),  # a draft already waiting keeps its state
+        (0, "Awaiting Quality", 1),  # a draft in the state ruling 81 removed: no state of the workflow, to Draft
         (1, "Awaiting Quality", 1),  # submitted while the switch was off
         (0, "Cancelled", 1),  # an amended copy made while the switch was off
         (1, "Submitted", 2),
@@ -581,7 +580,10 @@ class TestExistingPlans(unittest.TestCase):
         self.assertEqual(again, {"Draft": 0, "Submitted": 0, "Cancelled": 0})
 
     def test_without_the_reset_a_waiting_draft_keeps_its_state_and_confirmer(self):
-        rows = [("PP-9999-001", 0, "Awaiting Quality", "2026-01-01 08:00:00", "u-prod")]
+        rows = [
+            ("PP-9999-001", 0, "Confirmed", "2026-01-01 08:00:00", "u-prod"),
+            ("PP-9999-002", 0, "Awaiting Production", "2026-01-02 08:00:00", None),
+        ]
         site = SqlitePlans(rows)
         db = mock.MagicMock()
         db.sql.side_effect = site.sql
@@ -589,8 +591,29 @@ class TestExistingPlans(unittest.TestCase):
         with mock.patch.object(frappe, "db", db):
             self.assertEqual(W.map_existing_plans(), {"Draft": 0, "Submitted": 0, "Cancelled": 0})
         self.assertEqual(
-            site.con.execute("select workflow_state, amb_production_confirmed_by from `tabProduction Plan`").fetchall(),
-            [("Awaiting Quality", "u-prod")],
+            site.con.execute(
+                "select workflow_state, amb_production_confirmed_by from `tabProduction Plan` order by name"
+            ).fetchall(),
+            [("Confirmed", "u-prod"), ("Awaiting Production", None)],
+        )
+
+    def test_the_mapping_alone_would_send_awaiting_quality_to_draft_so_enable_promotes_first(self):
+        """Ruling 81: Awaiting Quality is no state of the workflow; the mapping sends a draft in it to Draft. `enable`
+        moves it to Confirmed BEFORE the mapping (TestEnableOverTheTwoStepVersion in test_t538_one_confirmation)."""
+        rows = [("PP-9999-001", 0, "Awaiting Quality", "2026-01-01 08:00:00", "u-prod")]
+        site = SqlitePlans(rows)
+        db = mock.MagicMock()
+        db.sql.side_effect = site.sql
+        db.has_column.return_value = True
+        with mock.patch.object(frappe, "db", db):
+            self.assertEqual(W.promote_awaiting_quality(), ["PP-9999-001"])
+            self.assertEqual(W.map_existing_plans(), {"Draft": 0, "Submitted": 0, "Cancelled": 0})
+            self.assertEqual(W.promote_awaiting_quality(), [])
+        self.assertEqual(
+            site.con.execute(
+                "select workflow_state, amb_production_confirmed_by, modified from `tabProduction Plan`"
+            ).fetchall(),
+            [("Confirmed", "u-prod", "2026-01-01 08:00:00")],
         )
 
     def test_enable_reports_before_after_and_its_own_rows_truthfully(self):
@@ -639,8 +662,8 @@ class TestExistingPlans(unittest.TestCase):
         got = {}
         for _n, ds, st, _m in after:
             got[(ds, st)] = got.get((ds, st), 0) + 1
-        self.assertEqual(got, {(0, "Draft"): 9, (0, "Awaiting Quality"): 1, (1, "Submitted"): 8, (2, "Cancelled"): 3})
-        self.assertEqual(mapped, {"Draft": 1, "Submitted": 1, "Cancelled": 0})  # what Frappe's own step left over
+        self.assertEqual(got, {(0, "Draft"): 10, (1, "Submitted"): 8, (2, "Cancelled"): 3})
+        self.assertEqual(mapped, {"Draft": 2, "Submitted": 1, "Cancelled": 0})  # what Frappe's own step left over
         self.assertEqual(again, {"Draft": 0, "Submitted": 0, "Cancelled": 0})
 
 
@@ -666,12 +689,12 @@ class TestTheConfirmersRowsOnTheProductionPlan(unittest.TestCase):
         with PermSite() as site:
             mu = site.effective("Production Plan", "Manufacturing User")
             perm_rows.grant(W.RIGHTS_KEY, "Production Plan", W.CONFIRMER_RIGHTS, **QUIET)
-            for role in ("Manufacturing Manager", "Quality Engineer"):
-                self.assertEqual(site.effective("Production Plan", role), {"read", "write"})
+            self.assertEqual(site.effective("Production Plan", "Manufacturing Manager"), {"read", "write"})
+            for role in ("Quality Engineer", "Quality Manager", "Planeacion"):
+                self.assertEqual(site.effective("Production Plan", role), set())  # ruling 81: no Quality right
             self.assertEqual(site.effective("Production Plan", "Manufacturing User"), mu)
-            self.assertEqual(site.effective("Production Plan", "Planeacion"), set())
             perm_rows.grant(W.RIGHTS_KEY, "Production Plan", W.CONFIRMER_RIGHTS, **QUIET)
-            self.assertEqual(len(site.rows("Production Plan")), len(site.standard["Production Plan"]) + 2)
+            self.assertEqual(len(site.rows("Production Plan")), len(site.standard["Production Plan"]) + 1)
             perm_rows.revoke(W.RIGHTS_KEY, **QUIET)
             self.assertEqual(site.rows("Production Plan"), [])  # back on the standard rows
 
@@ -680,40 +703,39 @@ class TestTheConfirmersRowsOnTheProductionPlan(unittest.TestCase):
 
         with PermSite() as site:
             perm_rows.grant(W.RIGHTS_KEY, "Production Plan", W.CONFIRMER_RIGHTS, **QUIET)
-            for role in ("Manufacturing Manager", "Quality Engineer"):
-                self.assertEqual(
-                    site.exact("Production Plan", role),
-                    [dict({f: 0 for f in FLAGS}, permlevel=0, if_owner=0, read=1, write=1)],
-                )
+            self.assertEqual(
+                site.exact("Production Plan", "Manufacturing Manager"),
+                [dict({f: 0 for f in FLAGS}, permlevel=0, if_owner=0, read=1, write=1)],
+            )
 
     def test_an_existing_confirmer_row_gets_only_what_it_lacks_and_revoke_takes_only_that_back(self):
         from test_t528_planner_rights import FLAGS
 
-        mine = dict(parent="Production Plan", role="Quality Engineer", read=1, print=1)
+        mine = dict(parent="Production Plan", role="Manufacturing Manager", read=1, print=1)
         with PermSite([mine]) as site:
             perm_rows.grant(W.RIGHTS_KEY, "Production Plan", W.CONFIRMER_RIGHTS, **QUIET)
             self.assertEqual(
-                site.exact("Production Plan", "Quality Engineer"),
+                site.exact("Production Plan", "Manufacturing Manager"),
                 [dict({f: 0 for f in FLAGS}, permlevel=0, if_owner=0, read=1, write=1, print=1)],
             )
             perm_rows.revoke(W.RIGHTS_KEY, **QUIET)
             self.assertEqual(
-                site.exact("Production Plan", "Quality Engineer"),
+                site.exact("Production Plan", "Manufacturing Manager"),
                 [dict({f: 0 for f in FLAGS}, permlevel=0, if_owner=0, read=1, print=1)],
             )
 
     def test_write_lands_on_the_new_row_not_on_an_if_owner_row_of_the_same_role(self):
-        owner_row = dict(parent="Production Plan", role="Quality Engineer", read=1, if_owner=1)
+        owner_row = dict(parent="Production Plan", role="Manufacturing Manager", read=1, if_owner=1)
         with PermSite([owner_row]) as site:
             perm_rows.grant(W.RIGHTS_KEY, "Production Plan", W.CONFIRMER_RIGHTS, **QUIET)
-            self.assertIn(("Quality Engineer", 0, 1, ("read",)), site.rows("Production Plan"))
-            self.assertIn(("Quality Engineer", 0, 0, ("read", "write")), site.rows("Production Plan"))
+            self.assertIn(("Manufacturing Manager", 0, 1, ("read",)), site.rows("Production Plan"))
+            self.assertIn(("Manufacturing Manager", 0, 0, ("read", "write")), site.rows("Production Plan"))
 
     def test_a_missing_role_gets_no_row(self):
         with PermSite() as site:
-            site.ROLES = PermSite.ROLES - {"Quality Engineer"}
+            site.ROLES = PermSite.ROLES - {"Manufacturing Manager"}
             perm_rows.grant(W.RIGHTS_KEY, "Production Plan", W.CONFIRMER_RIGHTS, **QUIET)
-            self.assertNotIn("Quality Engineer", {r[0] for r in site.rows("Production Plan")})
+            self.assertNotIn("Manufacturing Manager", {r[0] for r in site.rows("Production Plan")})
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -728,19 +750,20 @@ def es_rows():
 class TestWorkflowTranslations(unittest.TestCase):
     OURS = (
         "Awaiting Production",
-        "Awaiting Quality",
         "Request Confirmation",
         "Confirm Production",
-        "Confirm Quality",
         "Send Back",
         "Production Plan Confirmation",
         "Production confirmed by",
     )
+    # ruling 81 removed them from the workflow; their masters stay (and old Versions and comments name the state),
+    # so their rows stay
+    KEPT = ("Awaiting Quality", "Confirm Quality")
     GENERIC = ("Draft", "Submitted", "Cancelled", "Confirmed", "Submit", "Cancel")
 
     def test_each_name_of_ours_has_a_spanish_row_and_no_generic_word_has_one(self):
         rows = es_rows()
-        for text in self.OURS:
+        for text in self.OURS + self.KEPT:
             self.assertTrue(rows.get(text), text)
         for text in self.GENERIC:
             self.assertNotIn(text, rows)
@@ -757,9 +780,19 @@ class TestWorkflowTranslations(unittest.TestCase):
     def test_names_used_by_the_spec_are_these(self):
         self.assertEqual(
             set(W.ACTIONS) - set(self.GENERIC),
-            {"Request Confirmation", "Confirm Production", "Confirm Quality", "Send Back"},
+            {"Request Confirmation", "Confirm Production", "Send Back"},
         )
-        self.assertEqual(set(W.STATES) - set(self.GENERIC), {"Awaiting Production", "Awaiting Quality"})
+        self.assertEqual(set(W.STATES) - set(self.GENERIC), {"Awaiting Production"})
+
+    def test_no_sentence_of_the_module_or_its_spanish_row_names_quality(self):  # ruling 81
+        src = open(os.path.join(APP, "rnd_warehouse_management", "pp_workflow.py"), encoding="utf-8").read()
+        sentences = set()
+        for m in re.finditer(r'_\(\s*((?:"[^"]*"\s*)+)\)', src):
+            sentences.add("".join(re.findall(r'"([^"]*)"', m.group(1))))
+        rows = es_rows()
+        for text in sentences:
+            self.assertNotIn("Quality", text)
+            self.assertNotIn("Calidad", rows[text])
 
 
 if __name__ == "__main__":
