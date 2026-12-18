@@ -386,7 +386,7 @@ class TestTrackChanges(unittest.TestCase):
             self.assertEqual(len([w for w in site.writes if w[1] == "Property Setter"]), 1)
 
     def test_a_sites_own_setter_is_left_and_not_recorded(self):
-        for value in ("1", "0"):
+        for value in ("1",):  # "0": enable refuses (SF-b, TestTrackChangesOff)
             own = dict(
                 TRACK,
                 doctype="Property Setter",
@@ -419,6 +419,55 @@ class TestTrackChanges(unittest.TestCase):
             self.assertTrue(W.track_changes_on())
             W.disable()
             self.assertTrue(W.track_changes_on())
+
+
+class TestTrackChangesOff(unittest.TestCase):
+    """SF-b (TASKS-541 second read): ruling 84 needs the Version rows. While a Property Setter keeps Track Changes off
+    on the plan, `enable` does nothing and says why and who acts (bilingual, by role); `status` reports it."""
+
+    OWN_OFF = dict(
+        TRACK,
+        doctype="Property Setter",
+        name="Production Plan-main-track_changes",
+        value="0",
+        property_type="Check",
+    )
+
+    def enable(self):
+        said = []
+        es = lambda text, *a, **k: f"[es]{text}" if k.get("lang") == "es" else text  # noqa: E731
+        with mock.patch.object(W, "say", side_effect=said.append), mock.patch.object(W, "_", side_effect=es):
+            out = W.enable()
+        return out, said
+
+    def assert_refused(self, site, said, out, setter):
+        text = W.TRACK_OFF_ENABLE_TEXT.format(setter, "System Manager")
+        self.assertIn(f"[es]{W.TRACK_OFF_ENABLE_TEXT}".format(setter, "[es]System Manager") + " / " + text, said)
+        self.assertFalse(out["track_changes"])
+        self.assertEqual(site.writes, [])  # nothing done: no record, no grant, no setter
+
+    def test_a_sites_own_setter_off_at_enable(self):
+        with RecordSite([WO_WORKFLOW, dict(self.OWN_OFF)]) as site, mock.patch.object(W.perm_rows, "grant") as grant:
+            out, said = self.enable()
+            self.assert_refused(site, said, out, self.OWN_OFF["name"])
+            grant.assert_not_called()
+            self.assertIsNone(site.find("Workflow", W.WORKFLOW))
+
+    def test_turned_off_later_in_customize_form(self):
+        with RecordSite([WO_WORKFLOW]) as site, mock.patch.object(W.perm_rows, "grant"):
+            self.enable()
+            ps = site.find("Property Setter", TRACK)
+            ps["value"] = "0"  # Customize Form edits this module's setter
+            site.writes = []
+            out, said = self.enable()
+            self.assert_refused(site, said, out, ps["name"])
+            self.assertFalse(W.status()["track_changes"])
+
+    def test_off_without_a_setter_enable_turns_it_on(self):
+        with RecordSite([WO_WORKFLOW]) as site, mock.patch.object(W.perm_rows, "grant"):
+            out, _said = self.enable()
+            self.assertTrue(out["track_changes"])
+            self.assertIsNotNone(site.find("Workflow", W.WORKFLOW))
 
 
 class TestTheSpecPassesFrappesOwnWorkflowController(unittest.TestCase):

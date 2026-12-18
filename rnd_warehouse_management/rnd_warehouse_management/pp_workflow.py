@@ -435,6 +435,27 @@ def track_changes_on():
     return bool(cint(frappe.get_meta(DOCTYPE).get("track_changes")))
 
 
+# SF-b (TASKS-541 second read): ruling 84 reads the plan's Version rows; with Track Changes off no row is written, so
+# every confirmation would be refused as "record missing" and the way out (send back, request again) would write
+# nothing either. `enable` refuses while a Property Setter keeps it off (the site's own, or this module's unticked
+# later in Customize Form) instead of overriding it: the setter is a deliberate setting of the site, and `disable`
+# could not give it back (it removes only the setter this module made). Who turns it on is named by role.
+SYSTEMS = "System Manager"  # Frappe: the role of Customize Form
+TRACK_OFF_ENABLE_TEXT = (
+    "Track Changes is off on Production Plan (Property Setter {0}). The confirmation reads who requested and who "
+    "changed a plan from its Version rows, which are written only while Track Changes is on. Nothing done: a user "
+    "with the role {1} must turn Track Changes on for Production Plan (Customize Form), then run enable again."
+)
+
+
+def track_changes_blocked():
+    """The Property Setter that keeps Track Changes off on the plan, else None (on, or off with no setter: then
+    `turn_on_track_changes` makes one)."""
+    if track_changes_on():
+        return None
+    return frappe.db.get_value("Property Setter", TRACK_FILTERS, "name") or None
+
+
 def turn_on_track_changes():
     """Track Changes on, the framework's way (a Property Setter), when it is off and no setter of the site's own
     exists for it. A site's own setting (on, or a setter of its own saying off) is left as it is and not recorded."""
@@ -599,6 +620,14 @@ def enable():
     missing = [role for role in (PLANNER, PRODUCTION) if not frappe.db.exists("Role", role)]
     if missing:
         say(f"the role(s) {', '.join(missing)} do not exist on this site: nothing done (the workflow needs them)")
+        return status()
+    blocked = track_changes_blocked()
+    if blocked:
+        say(
+            _(TRACK_OFF_ENABLE_TEXT, lang="es").format(blocked, _(SYSTEMS, lang="es"))
+            + " / "
+            + TRACK_OFF_ENABLE_TEXT.format(blocked, SYSTEMS)
+        )
         return status()
     # counted before the Workflow record is made or switched on: Frappe's Workflow.on_update maps the EMPTY states by
     # docstatus with its own UPDATE (update_default_workflow_status), before this module's own pass runs
@@ -792,6 +821,11 @@ REQUESTER_TEXT = (
 EDITOR_TEXT = (
     "Production Plan {0}: you made the latest change to {1}, so another user with the role {2} must confirm it."
 )
+TRACK_OFF_TEXT = (
+    "Production Plan {0} cannot be confirmed: Track Changes is off on Production Plan, so no record of who requested "
+    "its confirmation is kept. A user with the role {1} must turn Track Changes on; then a user with the role {2} "
+    "sends it back and a user with the role {3} requests the confirmation again."
+)
 NO_RECORD_TEXT = (
     "Production Plan {0} cannot be confirmed: the record of who requested its confirmation is missing. A user with "
     "the role {1} must send it back, and a user with the role {2} must request the confirmation again."
@@ -859,11 +893,20 @@ def latest_editor(record):
 
 def refuse_own_confirmation(doc, stored, user):
     """Ruling 84. A missing record (requested before Track Changes, moved by UPDATE, a deleted Version) fails closed:
-    the plan is sent back and requested again, which writes the row. No editor row: no watched change was recorded
-    after the plan's insert (an insert writes no Version), and its author is the creator, refused above."""
+    the plan is sent back and requested again, which writes the row. With Track Changes off nothing writes it, so the
+    message names that cause and who turns it on (SF-b). No editor row: no watched change was recorded after the
+    plan's insert (a plain insert writes no Version; an amendment's insert writes one against the amended plan, whose
+    author, the amender, is the creator, refused above either way)."""
     record = plan_record(doc.name)
     requester = latest_requester(record, stored) if record is not None else None
     production = _(PRODUCTION, lang="es"), PRODUCTION
+    if not requester and not track_changes_on():
+        systems, planner = (_(SYSTEMS, lang="es"), SYSTEMS), (_(PLANNER, lang="es"), PLANNER)
+        _refuse(
+            _(TRACK_OFF_TEXT, lang="es").format(doc.name, systems[0], production[0], planner[0])
+            + " / "
+            + TRACK_OFF_TEXT.format(doc.name, systems[1], production[1], planner[1])
+        )
     if not requester:
         planner = _(PLANNER, lang="es"), PLANNER
         _refuse(

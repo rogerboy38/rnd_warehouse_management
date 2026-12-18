@@ -983,7 +983,7 @@ class TestVersionsOnceTrackChangesIsOn(unittest.TestCase):
             self.assertEqual(s.versions, [])
             with self.assertRaises(fw.WorkflowPermissionError) as e:  # ruling 84: no record of the request
                 s.act("u-prod", name, W.CONFIRM_PRODUCTION)
-            self.assertIn("the record of who requested its confirmation is missing", str(e.exception))
+            self.assertIn("Track Changes is off on Production Plan", str(e.exception))  # SF-b: the cause named
             self.assertEqual(s.store[name]["workflow_state"], W.AWAIT_PRODUCTION)
 
     def test_the_workflow_comment_is_the_next_state_name_in_the_actors_language(self):

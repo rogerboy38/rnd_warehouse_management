@@ -270,12 +270,29 @@ class TestTheMessages(unittest.TestCase):
                 for user in ("u-all", "u-prod", "u-planner", "u-planner2"):
                     self.assertNotIn(user, msg)
 
+    def test_track_changes_off_names_the_cause_and_who_turns_it_on(self):
+        """SF-b: with Track Changes off nothing records a request, so the way out alone would never work."""
+        with Site(track_changes=0) as s:
+            name = s.add(owner="u-planner2")
+            s.act("u-planner", name, W.REQUEST)
+            self.assertEqual(
+                self.caught(s, "u-prod", name),
+                f"[es]{W.TRACK_OFF_TEXT}".format(
+                    name, "[es]System Manager", "[es]Manufacturing Manager", "[es]Planeacion"
+                )
+                + " / "
+                + W.TRACK_OFF_TEXT.format(name, "System Manager", "Manufacturing Manager", "Planeacion"),
+            )
+        with Site(track_changes=1) as s:  # on: today's way out, not the Track Changes text
+            lost = s.add(state=W.AWAIT_PRODUCTION, requested_by=False)
+            self.assertNotIn("Track Changes", self.caught(s, "u-prod", lost))
+
     def test_every_text_has_its_spanish_row(self):
         path = os.path.join(os.path.dirname(HERE), "rnd_warehouse_management", "translations", "es.csv")
         import csv
 
         keys = {r[0]: r[1] for r in csv.reader(open(path, encoding="utf-8"))}
-        for text in (W.REQUESTER_TEXT, W.EDITOR_TEXT, W.NO_RECORD_TEXT):
+        for text in (W.REQUESTER_TEXT, W.EDITOR_TEXT, W.NO_RECORD_TEXT, W.TRACK_OFF_TEXT, W.TRACK_OFF_ENABLE_TEXT):
             self.assertIn(text, keys)
             self.assertEqual(keys[text].count("{"), text.count("{"))
 
