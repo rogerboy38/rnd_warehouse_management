@@ -893,20 +893,22 @@ def latest_editor(record):
 
 def refuse_own_confirmation(doc, stored, user):
     """Ruling 84. A missing record (requested before Track Changes, moved by UPDATE, a deleted Version) fails closed:
-    the plan is sent back and requested again, which writes the row. With Track Changes off nothing writes it, so the
-    message names that cause and who turns it on (SF-b). No editor row: no watched change was recorded after the
+    the plan is sent back and requested again, which writes the row. With Track Changes off every confirmation is
+    refused, the message naming that cause and who turns it on (SF-b, D-SF1): no row read then can be trusted. No editor row: no watched change was recorded after the
     plan's insert (a plain insert writes no Version; an amendment's insert writes one against the amended plan, whose
     author, the amender, is the creator, refused above either way)."""
-    record = plan_record(doc.name)
-    requester = latest_requester(record, stored) if record is not None else None
     production = _(PRODUCTION, lang="es"), PRODUCTION
-    if not requester and not track_changes_on():
+    # D-SF1: refused whenever Track Changes is off, not only when no request is found: turned off AFTER a request was
+    # recorded, later moves and edits write no row, so an old requester or editor would be read instead of the real one
+    if not track_changes_on():
         systems, planner = (_(SYSTEMS, lang="es"), SYSTEMS), (_(PLANNER, lang="es"), PLANNER)
         _refuse(
             _(TRACK_OFF_TEXT, lang="es").format(doc.name, systems[0], production[0], planner[0])
             + " / "
             + TRACK_OFF_TEXT.format(doc.name, systems[1], production[1], planner[1])
         )
+    record = plan_record(doc.name)
+    requester = latest_requester(record, stored) if record is not None else None
     if not requester:
         planner = _(PLANNER, lang="es"), PLANNER
         _refuse(

@@ -231,6 +231,48 @@ class TestAMissingRecordFailsClosed(unittest.TestCase):
             self.assert_closed(s, name)
 
 
+def track_changes_off(s):
+    """Customize Form unticks Track Changes: no Version from now on (save_version returns at once)."""
+    s.track_changes = 0
+    s.meta.track_changes = 0
+    frappe.local.flags.in_install = "rnd_test"
+
+
+class TestTrackChangesTurnedOffAfterARecordedRequest(unittest.TestCase):
+    """D-SF1 (TASKS-541 delta read): the moves and edits after Track Changes went off write no row, so the old rows
+    name the wrong requester or editor; every confirmation is refused while it is off."""
+
+    def assert_refused(self, s, user, name):
+        with self.assertRaises(fw.WorkflowPermissionError) as caught:
+            s.act(user, name, W.CONFIRM_PRODUCTION)
+        self.assertIn("Track Changes is off on Production Plan", str(caught.exception))
+        self.assertEqual(s.row(name)["workflow_state"], W.AWAIT_PRODUCTION)
+
+    def test_a_self_request_after_it_went_off(self):
+        with Site() as s:
+            name = s.add(owner="u-planner2")
+            s.act("u-planner", name, W.REQUEST)  # recorded
+            track_changes_off(s)
+            s.act("u-prod", name, W.SEND_BACK)  # not recorded
+            s.act("u-all", name, W.REQUEST)  # not recorded: the record still names u-planner
+            self.assert_refused(s, "u-all", name)
+
+    def test_the_last_editor_after_it_went_off(self):
+        with Site() as s, mock.patch.object(frappe, "msgprint"):
+            name = s.add(owner="u-planner2")
+            s.act("u-planner", name, W.REQUEST)  # recorded
+            track_changes_off(s)
+            edit(s, "u-prod", name)  # not recorded; back to Draft
+            s.act("u-planner", name, W.REQUEST)  # not recorded
+            self.assert_refused(s, "u-prod", name)
+
+    def test_nobody_confirms_while_it_is_off(self):
+        with Site() as s:
+            name = requested(s, owner="u-planner2", requester="u-planner")  # recorded, a clean request
+            track_changes_off(s)
+            self.assert_refused(s, "u-prod", name)
+
+
 class TestTheMessages(unittest.TestCase):
     def tr(self, text, *a, **k):
         return f"[es]{text}" if k.get("lang") == "es" else text
