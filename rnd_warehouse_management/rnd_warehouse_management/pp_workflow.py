@@ -136,6 +136,9 @@ WATCHED_FIELDS = {
     # ruling 79 (TASKS-537): copied onto every Work Order (project) / sets its company and default warehouses
     "project": "Project",
     "company": "Company",
+    # SF1 owner ruling (TASKS-537): Make Work Order groups and sizes the Work Orders by it (ERPNext
+    # get_production_items: "Material Request" keys by the MR row and ASSIGNS planned_qty, so Sales Order rows collapse)
+    "get_items_from": "Get Items From",
 }
 WAITING = (AWAIT_PRODUCTION, CONFIRMED)
 TRACK_FILTERS = {"doc_type": DOCTYPE, "doctype_or_field": "DocType", "property": "track_changes"}

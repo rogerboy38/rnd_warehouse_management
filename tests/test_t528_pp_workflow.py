@@ -96,6 +96,7 @@ def workflow_from_spec():
 
 # the watched switches and one watched table (Assembly Items) are stored too, for ruling 73 (TASKS-532)
 LINK_SWITCHES = ("for_warehouse", "sub_assembly_warehouse", "project", "company")  # Link fields of WATCHED_FIELDS
+SELECT_SWITCHES = {"get_items_from": "Sales Order"}  # Select fields of WATCHED_FIELDS, as a plan built from SOs
 DATA_FIELDS = (
     ("name", "owner", "docstatus", "workflow_state", W.CONFIRMER_FIELD, "modified", "amended_from", "status")
     + tuple(W.WATCHED_FIELDS)
@@ -280,7 +281,11 @@ class Site:
                 frappe._dict(fieldname=W.CONFIRMER_FIELD, fieldtype="Link", options="User", hidden=1),
             ]
             + [
-                frappe._dict(fieldname=f, fieldtype="Link" if f in LINK_SWITCHES else "Check", options="Warehouse")
+                frappe._dict(
+                    fieldname=f,
+                    fieldtype="Link" if f in LINK_SWITCHES else "Select" if f in SELECT_SWITCHES else "Check",
+                    options="Warehouse",
+                )
                 for f in W.WATCHED_FIELDS
             ]
             + [frappe._dict(fieldname="po_items", fieldtype="Table", options="Production Plan Item")],
@@ -303,7 +308,7 @@ class Site:
             modified=self.tick(),
             status={0: "Draft", 1: "Submitted", 2: "Cancelled"}[docstatus],
             **{W.CONFIRMER_FIELD: by},
-            **{f: (None if f in LINK_SWITCHES else 0) for f in W.WATCHED_FIELDS},
+            **{f: (None if f in LINK_SWITCHES else SELECT_SWITCHES.get(f, 0)) for f in W.WATCHED_FIELDS},
             po_items=[{"name": "row-1", "item_code": "ITEM-9999-A", "planned_qty": "40"}],
         )
         self.store[name].update(more)
