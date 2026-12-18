@@ -46,7 +46,8 @@ confirmer emptied, by the editor. The user is told in the same response, in Span
 OVER AN EARLIER VERSION (the two-step workflow, with Quality Manager up to 63837e7 or Quality Engineer up to
 TASKS-537 item 4): `enable` puts the record back as it must be (no Awaiting Quality, no Quality transition), takes back
 the Quality rows an earlier `enable` recorded, moves each draft in Awaiting Quality to Confirmed (Production had
-confirmed it; a plain UPDATE: no save, `modified` and the confirmer kept), and tidies the Open Workflow Action rows.
+confirmed it; a plain UPDATE: no save, `modified` and the confirmer kept, the move recorded by a Version row
+marked ENABLE_REFERENCE), and tidies the Open Workflow Action rows.
 The Workflow State master "Awaiting Quality" stays (a master, used by no transition).
 
 WORKFLOW ACTION ROWS (SF2 owner ruling, TASKS-537): Frappe makes a plan's Open row for a state only on its FIRST visit
@@ -340,14 +341,16 @@ def assert_workflow():
 
 MAPPING = ((0, DRAFT, DRAFT_STATES), (1, SUBMITTED, (SUBMITTED,)), (2, CANCELLED, (CANCELLED,)))
 WHERE = "where `docstatus` = %(docstatus)s and ifnull(`workflow_state`, '') not in %(keep)s"
-COUNT_SQL = "select count(*) from `tabProduction Plan` " + WHERE
+PICK = "select name, ifnull(`workflow_state`, ''), ifnull(`amb_production_confirmed_by`, '') from `tabProduction Plan` "
+PICK_NO_CONFIRMER = "select name, ifnull(`workflow_state`, ''), '' from `tabProduction Plan` "
+COUNT_SQL = PICK_NO_CONFIRMER + WHERE  # TASKS-541 item 4: the plans themselves, for their Version rows
 # enable after the switch was off: every draft goes back to Draft with its confirmer emptied, so that no confirmation
 # survives a disable/enable cycle (a plan may have been changed, by anybody, while the switch was off)
 RESET_WHERE = (
     "where `docstatus` = 0 and (ifnull(`workflow_state`, '') != %(state)s"
     " or ifnull(`amb_production_confirmed_by`, '') != '')"
 )
-RESET_COUNT_SQL = "select count(*) from `tabProduction Plan` " + RESET_WHERE
+RESET_COUNT_SQL = PICK + RESET_WHERE
 RESET_SQL = (
     "update `tabProduction Plan` set `workflow_state` = %(state)s, `amb_production_confirmed_by` = NULL " + RESET_WHERE
 )
@@ -367,7 +370,8 @@ def plan_states():
 def map_existing_plans(reset_drafts=False):
     """The state of each plan whose stored state does not fit its docstatus (empty included): a draft gets Draft, a
     submitted plan Submitted, a cancelled one Cancelled. A plain UPDATE: no save, no validation, no hook, no Version,
-    `modified` untouched. Returns {state: plans changed}.
+    `modified` untouched; each plan moved gets its Version row (`record_move`, TASKS-541 item 4). Returns {state: plans
+    changed}.
     reset_drafts (enable, when the switch was off): EVERY draft not in Draft, or holding a confirmer, goes back to
     Draft with the confirmer emptied. Without it (the switch was on already) a draft in a waiting state keeps it."""
     if not frappe.db.has_column(DOCTYPE, STATE_FIELD):
@@ -375,15 +379,44 @@ def map_existing_plans(reset_drafts=False):
     out = {}
     for docstatus, state, keep in MAPPING:
         values = {"docstatus": docstatus, "keep": keep, "state": state}
-        if docstatus == 0 and reset_drafts and frappe.db.has_column(DOCTYPE, CONFIRMER_FIELD):
-            out[state] = frappe.db.sql(RESET_COUNT_SQL, values)[0][0]
-            if out[state]:
-                frappe.db.sql(RESET_SQL, values)
-            continue
-        out[state] = frappe.db.sql(COUNT_SQL, values)[0][0]
-        if out[state]:
-            frappe.db.sql(MAP_SQL, values)
+        reset = docstatus == 0 and reset_drafts and frappe.db.has_column(DOCTYPE, CONFIRMER_FIELD)
+        rows = frappe.db.sql(RESET_COUNT_SQL if reset else COUNT_SQL, values)
+        out[state] = len(rows)
+        if rows:
+            frappe.db.sql(RESET_SQL if reset else MAP_SQL, values)
+        for name, old, by in rows:
+            record_move(name, old, state, by, None if reset else by)
     return out
+
+
+# the mark of a Version row written by `enable` for a move it made by UPDATE: Frappe's own `updater_reference` (the
+# form timeline appends "via <label>", linked to the record); the agent reads a Version with this mark as a move
+ENABLE_REFERENCE = {"doctype": "Workflow", "docname": WORKFLOW, "label": "enable"}
+
+
+def record_move(name, old_state, new_state, old_by=None, new_by=None):
+    """One Version row for a plan this module moved by UPDATE (TASKS-541 item 4), the shape `save_version` writes
+    (`get_diff`: Link values as text, "" for empty), marked by ENABLE_REFERENCE. Inserted on its own: the plan is not
+    saved, its `modified` and hooks untouched. A field is listed only when it changed, as `get_diff` lists it."""
+    changed = [[STATE_FIELD, old_state or "", new_state or ""]] if (old_state or "") != (new_state or "") else []
+    if (old_by or "") != (new_by or ""):
+        changed.append([CONFIRMER_FIELD, old_by or "", new_by or ""])
+    data = {
+        "changed": changed,
+        "added": [],
+        "removed": [],
+        "row_changed": [],
+        "data_import": None,
+        "updater_reference": dict(ENABLE_REFERENCE),
+    }
+    frappe.get_doc(
+        {
+            "doctype": "Version",
+            "ref_doctype": DOCTYPE,
+            "docname": name,
+            "data": frappe.as_json(data, indent=None, separators=(",", ":")),
+        }
+    ).insert(ignore_permissions=True)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -508,7 +541,8 @@ PROMOTE_WHERE = "where `docstatus` = 0 and `workflow_state` = %(state)s"
 
 def promote_awaiting_quality():
     """Ruling 81: a draft left in Awaiting Quality (the two-step versions) had Production's confirmation; it becomes
-    Confirmed. A plain UPDATE: no save, no hook, no Version, `modified` and the confirmer untouched. Its Open row of
+    Confirmed. A plain UPDATE: no save, no hook, `modified` and the confirmer untouched; its move is recorded by a
+    Version row of its own (`record_move`). Its Open row of
     Awaiting Quality is closed by `tidy_workflow_actions`; `enable` then gives it the Open row of Confirmed Frappe
     would have made (`open_missing_actions_of_waiting_plans`). Returns the plans moved."""
     if not frappe.db.has_column(DOCTYPE, STATE_FIELD):
@@ -521,6 +555,8 @@ def promote_awaiting_quality():
             "update `tabProduction Plan` set `workflow_state` = %(to)s " + PROMOTE_WHERE,
             {"state": AWAIT_QUALITY, "to": CONFIRMED},
         )
+    for name in names:
+        record_move(name, AWAIT_QUALITY, CONFIRMED)  # TASKS-541 item 4; the confirmer is kept
     return names
 
 

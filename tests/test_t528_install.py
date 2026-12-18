@@ -101,6 +101,8 @@ class RecordSite:
             return doc["workflow_action_name"]
         if dt == "Custom Field":
             return f"{doc['dt']}-{doc['fieldname']}"
+        if dt == "Version":  # autoname hash; TASKS-541 item 4: enable's record of a move made by UPDATE
+            return f"VER-{sum(1 for d, _n in self.records if d == 'Version') + 1:03d}"
         if dt == "Property Setter":  # PropertySetter.autoname
             return f"{doc['doc_type']}-{doc.get('field_name') or doc.get('row_name') or 'main'}-{doc['property']}"
         raise AssertionError(dt)
@@ -451,6 +453,24 @@ class SqlitePlans:
         )
         rows = [tuple(r) + (None,) * (5 - len(r)) for r in rows]
         self.con.executemany("insert into `tabProduction Plan` values (?, ?, ?, ?, ?)", rows)
+        self.versions = []  # TASKS-541 item 4: the Version rows enable inserts (frappe.get_doc(...).insert())
+
+    def version_doc(self, data):
+        assert data["doctype"] == "Version", data
+        site = self
+
+        class Inserted(frappe._dict):
+            def insert(self, ignore_permissions=False):
+                site.versions.append((self.ref_doctype, self.docname, json.loads(self.data)))
+                return self
+
+        return Inserted(data)
+
+    def moves(self):
+        """(docname, changed) of each Version row, and every one marked as enable's."""
+        assert all(d["updater_reference"] == W.ENABLE_REFERENCE for _dt, _n, d in self.versions)
+        assert all(dt == "Production Plan" for dt, _n, _d in self.versions)
+        return [(n, d["changed"]) for _dt, n, d in self.versions]
 
     def sql(self, query, values=()):
         if isinstance(values, dict):  # pymysql's named style; a tuple value becomes `(v1, v2, ...)`
@@ -509,7 +529,7 @@ class TestExistingPlans(unittest.TestCase):
         db = mock.MagicMock()
         db.sql.side_effect = site.sql
         db.has_column.return_value = True
-        with mock.patch.object(frappe, "db", db):
+        with mock.patch.object(frappe, "db", db), mock.patch.object(frappe, "get_doc", side_effect=site.version_doc):
             fake = FakeWorkflow()
             Workflow.update_default_workflow_status(fake)  # what Frappe runs on every save of the Workflow
             mapped = W.map_existing_plans()
@@ -554,7 +574,7 @@ class TestExistingPlans(unittest.TestCase):
         db = mock.MagicMock()
         db.sql.side_effect = site.sql
         db.has_column.return_value = True
-        with mock.patch.object(frappe, "db", db):
+        with mock.patch.object(frappe, "db", db), mock.patch.object(frappe, "get_doc", side_effect=site.version_doc):
             mapped = W.map_existing_plans(reset_drafts=True)
             again = W.map_existing_plans(reset_drafts=True)
         got = site.con.execute(
@@ -578,6 +598,25 @@ class TestExistingPlans(unittest.TestCase):
         self.assertEqual([m for *_x, m, _b in got], [r[3] for r in rows])  # `modified` untouched
         self.assertEqual(mapped, {"Draft": 5, "Submitted": 1, "Cancelled": 1})  # the read-back counts them
         self.assertEqual(again, {"Draft": 0, "Submitted": 0, "Cancelled": 0})
+        # TASKS-541 item 4: one Version row per plan moved, as save_version would write it, marked as enable's
+        self.assertEqual(
+            site.moves(),
+            [
+                ("PP-9999-001", [["workflow_state", "Awaiting Production", "Draft"]]),
+                (
+                    "PP-9999-002",
+                    [["workflow_state", "Awaiting Quality", "Draft"], ["amb_production_confirmed_by", "u-prod", ""]],
+                ),
+                (
+                    "PP-9999-003",
+                    [["workflow_state", "Confirmed", "Draft"], ["amb_production_confirmed_by", "u-prod", ""]],
+                ),
+                ("PP-9999-004", [["amb_production_confirmed_by", "u-prod", ""]]),  # its state was Draft already
+                ("PP-9999-006", [["workflow_state", "", "Draft"]]),
+                ("PP-9999-007", [["workflow_state", "Confirmed", "Submitted"]]),
+                ("PP-9999-009", [["workflow_state", "Awaiting Quality", "Cancelled"]]),
+            ],
+        )
 
     def test_without_the_reset_a_waiting_draft_keeps_its_state_and_confirmer(self):
         rows = [
@@ -588,7 +627,7 @@ class TestExistingPlans(unittest.TestCase):
         db = mock.MagicMock()
         db.sql.side_effect = site.sql
         db.has_column.return_value = True
-        with mock.patch.object(frappe, "db", db):
+        with mock.patch.object(frappe, "db", db), mock.patch.object(frappe, "get_doc", side_effect=site.version_doc):
             self.assertEqual(W.map_existing_plans(), {"Draft": 0, "Submitted": 0, "Cancelled": 0})
         self.assertEqual(
             site.con.execute(
@@ -605,10 +644,11 @@ class TestExistingPlans(unittest.TestCase):
         db = mock.MagicMock()
         db.sql.side_effect = site.sql
         db.has_column.return_value = True
-        with mock.patch.object(frappe, "db", db):
+        with mock.patch.object(frappe, "db", db), mock.patch.object(frappe, "get_doc", side_effect=site.version_doc):
             self.assertEqual(W.promote_awaiting_quality(), ["PP-9999-001"])
             self.assertEqual(W.map_existing_plans(), {"Draft": 0, "Submitted": 0, "Cancelled": 0})
             self.assertEqual(W.promote_awaiting_quality(), [])
+        self.assertEqual(site.moves(), [("PP-9999-001", [["workflow_state", "Awaiting Quality", "Confirmed"]])])
         self.assertEqual(
             site.con.execute(
                 "select workflow_state, amb_production_confirmed_by, modified from `tabProduction Plan`"

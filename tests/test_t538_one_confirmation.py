@@ -11,6 +11,7 @@ document and Version code) for what such a plan shows afterwards.
 Run with `python -m pytest tests/test_t538_one_confirmation.py` from the repository root.
 """
 
+import json
 import os
 import sys
 import unittest
@@ -192,10 +193,36 @@ class TestEnableOverTheTwoStepVersion(unittest.TestCase):
                 self.assertEqual(set(visible_to(site, [MM])), {"WA-02", "WA-04", "WA-NEW-09"})
                 self.assertEqual(set(visible_to(site, [PL])), {"WA-04", "WA-NEW-09"})  # the promoted plan, to submit
 
-    def test_no_version_and_no_save_for_the_move(self):
+    def test_one_version_row_per_move_and_no_save(self):
+        """TASKS-541 item 4: each plan the UPDATEs moved gets one Version row, the shape save_version writes, marked by
+        ENABLE_REFERENCE; nothing saves a plan, no Comment."""
         for _quality, site, _before, _out in self.each():
             with site:
-                self.assertFalse([w for w in site.rec.writes if w[1] in ("Version", "Comment", "Production Plan")])
+                self.assertFalse([w for w in site.rec.writes if w[1] in ("Comment", "Production Plan")])
+                got = sorted(
+                    (r["docname"], r["ref_doctype"], json.loads(r["data"])["changed"], r["data"])
+                    for (dt, _n), r in site.rec.records.items()
+                    if dt == "Version"
+                )
+                self.assertEqual(
+                    [g[:3] for g in got],
+                    [
+                        ("PP-9999-002", W.DOCTYPE, [["workflow_state", "Awaiting Quality", "Confirmed"]]),
+                        ("PP-9999-006", W.DOCTYPE, [["workflow_state", "Awaiting Quality", "Submitted"]]),
+                    ],
+                )
+                for *_x, raw in got:
+                    self.assertEqual(
+                        json.loads(raw),
+                        {
+                            "changed": json.loads(raw)["changed"],
+                            "added": [],
+                            "removed": [],
+                            "row_changed": [],
+                            "data_import": None,
+                            "updater_reference": {"doctype": "Workflow", "docname": W.WORKFLOW, "label": "enable"},
+                        },
+                    )
 
     def test_a_second_enable_changes_nothing(self):
         for _quality, site, _before, _out in self.each():
