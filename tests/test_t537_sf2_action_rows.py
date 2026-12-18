@@ -145,6 +145,33 @@ class TestALaterVisitGetsItsRowAgain(unittest.TestCase):
             self.assertEqual(s.open_rows(name), [(W.AWAIT_PRODUCTION, (MM,))])
             self.assertEqual(s.listed_to(MM), [name])
 
+    def test_a_reset_gives_the_planner_an_open_draft_row_when_draft_was_visited_before(self):
+        """S5 (delta read): a plan created through the form has Frappe's Draft row from its first save (Completed at
+        the request), so Frappe's own step skips Draft on the reset; the Planner's Open Draft row comes from this
+        module only. By REST and by a plain server save with a watched change."""
+        for route in ("REST", "server save"):
+            with self.subTest(route=route), FrappeSite() as s:
+                s.as_user("u-planner")
+                doc = s.new_doc(W.DOCTYPE)
+                doc.insert()  # Frappe's first visit of Draft: its row for Planeacion
+                name = doc.name
+                self.assertEqual(s.open_rows(name), [(W.DRAFT, (PL,))])
+                s.act("u-planner", name, W.REQUEST)
+                s.act("u-prod", name, W.CONFIRM_PRODUCTION)
+                self.assertEqual(s.open_rows(name), [(W.CONFIRMED, (MM, PL))])
+                s.as_user("u-planner")
+                with mock.patch.object(frappe, "msgprint", Said()):
+                    if route == "REST":
+                        by_rest(s, name)
+                    else:
+                        plan = frappe.get_doc(W.DOCTYPE, name)
+                        plan.reserve_stock = 1
+                        plan.save()
+                self.assertEqual(s.row(name)["workflow_state"], W.DRAFT)
+                self.assertEqual(s.open_rows(name), [(W.DRAFT, (PL,))])
+                self.assertEqual(s.listed_to(PL), [name])
+                self.assertEqual(len([a for a in s.actions if a["workflow_state"] == W.DRAFT]), 2)  # Frappe's + ours
+
     def test_without_it_frappe_alone_shows_the_plan_to_nobody(self):
         """Red proof of the ruling's premise: the same send-back and re-request with this module's step off."""
         with FrappeSite() as s, mock.patch.object(W, "keep_actions_current", lambda doc, stored: None):
