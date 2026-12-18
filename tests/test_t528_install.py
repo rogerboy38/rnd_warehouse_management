@@ -440,9 +440,10 @@ class TestTrackChangesOff(unittest.TestCase):
             out = W.enable()
         return out, said
 
-    def assert_refused(self, site, said, out, setter):
+    def assert_refused(self, site, said, out, setter, setter_es=None):
         text = W.TRACK_OFF_ENABLE_TEXT.format(setter, "System Manager")
-        self.assertIn(f"[es]{W.TRACK_OFF_ENABLE_TEXT}".format(setter, "[es]System Manager") + " / " + text, said)
+        es = f"[es]{W.TRACK_OFF_ENABLE_TEXT}".format(setter_es or setter, "[es]System Manager")
+        self.assertIn(es + " / " + text, said)
         self.assertFalse(out["track_changes"])
         self.assertEqual(site.writes, [])  # nothing done: no record, no grant, no setter
 
@@ -473,7 +474,9 @@ class TestTrackChangesOff(unittest.TestCase):
             self.assertFalse(W.track_changes_on())
             site.writes = []
             out, said = self.enable()
-            self.assert_refused(site, said, out, ps["name"])
+            gone = W.RECORDED_DELETED.format(ps["name"])  # the text says the setter is gone
+            self.assertEqual(gone, "Production Plan-main-track_changes, recorded, now deleted")
+            self.assert_refused(site, said, out, gone, "[es]" + gone)
             st = W.status()
             self.assertIsNone(st["track_changes_setter_of_this_module"])  # never names a setter that is gone
             self.assertEqual(st["track_changes_setter_recorded_but_missing"], ps["name"])

@@ -448,14 +448,21 @@ TRACK_OFF_ENABLE_TEXT = (
 )
 
 
+RECORDED_DELETED = "{0}, recorded, now deleted"
+
+
 def track_changes_blocked():
     """The Property Setter that keeps Track Changes off on the plan, else None (on, or a first enable: off with no
     setter and none recorded, then `turn_on_track_changes` makes one). Customize Form's untick does not leave a setter
     saying 0: it DELETES this module's setter (the DocType's own value is 0 already), so a recorded setter that no
-    longer exists is the same deliberate setting and blocks too (named as recorded)."""
+    longer exists is the same deliberate setting and blocks too: returned as (name, RECORDED_DELETED)."""
     if track_changes_on():
         return None
-    return frappe.db.get_value("Property Setter", TRACK_FILTERS, "name") or perm_rows.stored_default(TRACK_KEY) or None
+    existing = frappe.db.get_value("Property Setter", TRACK_FILTERS, "name")
+    if existing:
+        return existing
+    recorded = perm_rows.stored_default(TRACK_KEY)
+    return (recorded, RECORDED_DELETED) if recorded else None
 
 
 def track_changes_setter_status():
@@ -636,10 +643,13 @@ def enable():
         return status()
     blocked = track_changes_blocked()
     if blocked:
+        label_es, label = blocked, blocked
+        if isinstance(blocked, tuple):  # the recorded setter, deleted by Customize Form's untick
+            label_es, label = _(RECORDED_DELETED, lang="es").format(blocked[0]), RECORDED_DELETED.format(blocked[0])
         say(
-            _(TRACK_OFF_ENABLE_TEXT, lang="es").format(blocked, _(SYSTEMS, lang="es"))
+            _(TRACK_OFF_ENABLE_TEXT, lang="es").format(label_es, _(SYSTEMS, lang="es"))
             + " / "
-            + TRACK_OFF_ENABLE_TEXT.format(blocked, SYSTEMS)
+            + TRACK_OFF_ENABLE_TEXT.format(label, SYSTEMS)
         )
         return status()
     # counted before the Workflow record is made or switched on: Frappe's Workflow.on_update maps the EMPTY states by
@@ -846,8 +856,26 @@ NO_RECORD_TEXT = (
 )
 
 
+SETTER_NEWER_TEXT = (
+    "Production Plan {0} cannot be confirmed: Track Changes on Production Plan was changed after its confirmation "
+    "was requested, so the record since that request may be incomplete. A user with the role {1} must send it back, "
+    "and a user with the role {2} must request the confirmation again."
+)
+
+
+def setter_changed_since(requested_at):
+    """True when the Track Changes Property Setter of the plan was created or modified at or after `requested_at`
+    (the later of its `creation` and `modified`; one deleted and made again has a new `creation`). With no setter
+    (Track Changes on by the DocType's own value) there is no change time to compare: False."""
+    setter = frappe.db.get_value("Property Setter", TRACK_FILTERS, ["creation", "modified"], as_dict=True)
+    if not setter or requested_at is None:
+        return False
+    changed_at = max(t for t in (setter.get("creation"), setter.get("modified")) if t is not None)
+    return changed_at >= requested_at
+
+
 def plan_record(name):
-    """The plan's Version rows, newest first, each (owner, data); None when a row cannot be read."""
+    """The plan's Version rows, newest first, each (owner, data, creation); None when a row cannot be read."""
     out = []
     for row in frappe.get_all(
         "Version",
@@ -861,7 +889,7 @@ def plan_record(name):
             return None
         if not isinstance(data, dict):
             return None
-        out.append((row.get("owner"), data))
+        out.append((row.get("owner"), data, row.get("creation")))
     return out
 
 
@@ -882,23 +910,29 @@ def touches_watched(data):
 
 
 def latest_requester(record, stored):
-    """The owner of the Version that moved the plan into Awaiting Production in this round, else None (missing).
+    """The owner of the round's request row (`latest_request`), else None."""
+    return latest_request(record, stored)[0]
+
+
+def latest_request(record, stored):
+    """(owner, creation) of the Version that moved the plan into Awaiting Production in this round, else None (missing).
     The newest row moving workflow_state must move it INTO the stored state (else the plan was moved without a
     record); rows into Awaiting Quality (the two-step record's Production step) are passed over; the next one must
-    be the move into Awaiting Production. A send-back or a reset (into Draft) ends the round: a new request counts."""
-    moves = [(owner, move) for owner, data in record if (move := state_move(data))]
+    be the move into Awaiting Production. A send-back or a reset (into Draft) ends the round: a new request counts.
+    (None, None) when missing."""
+    moves = [(owner, move, at) for owner, data, at in record if (move := state_move(data))]
     if not moves or moves[0][1][1] != (stored or ""):
-        return None
-    for owner, (_old, new) in moves:
+        return None, None
+    for owner, (_old, new), at in moves:
         if new == AWAIT_QUALITY:
             continue
-        return owner if new == AWAIT_PRODUCTION else None
-    return None
+        return (owner, at) if new == AWAIT_PRODUCTION else (None, None)
+    return None, None
 
 
 def latest_editor(record):
     """(owner, watched fieldnames) of the newest Version changing a watched field or table, else (None, [])."""
-    for owner, data in record:
+    for owner, data, _at in record:
         changed = touches_watched(data)
         if changed:
             return owner, changed
@@ -908,9 +942,14 @@ def latest_editor(record):
 def refuse_own_confirmation(doc, stored, user):
     """Ruling 84. A missing record (requested before Track Changes, moved by UPDATE, a deleted Version) fails closed:
     the plan is sent back and requested again, which writes the row. With Track Changes off every confirmation is
-    refused, the message naming that cause and who turns it on (SF-b, D-SF1): no row read then can be trusted. No editor row: no watched change was recorded after the
-    plan's insert (a plain insert writes no Version; an amendment's insert writes one against the amended plan, whose
-    author, the amender, is the creator, refused above either way)."""
+    refused, the message naming that cause and who turns it on (SF-b, D-SF1): no row read then can be trusted.
+    Setter-time check (owner ruling): Track Changes changed after the round's request (its Property Setter created or
+    modified later) means rows since that request may be missing, so it is refused until a new request.
+    No editor row: no watched change was recorded after the plan's insert (a plain insert writes no Version; an
+    amendment's insert writes one against the amended plan, whose author, the amender, is the creator, refused above
+    either way).
+    THE REMAINING LIMIT: an edit made while Track Changes was off, and requested again only after it was back on,
+    stays invisible: its author is not refused as the latest editor."""
     production = _(PRODUCTION, lang="es"), PRODUCTION
     # D-SF1: refused whenever Track Changes is off, not only when no request is found: turned off AFTER a request was
     # recorded, later moves and edits write no row, so an old requester or editor would be read instead of the real one
@@ -922,7 +961,14 @@ def refuse_own_confirmation(doc, stored, user):
             + TRACK_OFF_TEXT.format(doc.name, systems[1], production[1], planner[1])
         )
     record = plan_record(doc.name)
-    requester = latest_requester(record, stored) if record is not None else None
+    requester, requested_at = latest_request(record, stored) if record is not None else (None, None)
+    if requester and setter_changed_since(requested_at):
+        planner = _(PLANNER, lang="es"), PLANNER
+        _refuse(
+            _(SETTER_NEWER_TEXT, lang="es").format(doc.name, production[0], planner[0])
+            + " / "
+            + SETTER_NEWER_TEXT.format(doc.name, production[1], planner[1])
+        )
     if not requester:
         planner = _(PLANNER, lang="es"), PLANNER
         _refuse(

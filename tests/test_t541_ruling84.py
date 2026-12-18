@@ -273,6 +273,59 @@ class TestTrackChangesTurnedOffAfterARecordedRequest(unittest.TestCase):
             self.assert_refused(s, "u-prod", name)
 
 
+def track_changes_back_on(s, created=True):
+    """Customize Form ticks it again: Frappe makes the setter anew (same name, new creation) or changes it."""
+    s.track_changes = 1
+    s.meta.track_changes = 1
+    frappe.local.flags.in_install = None
+    s.retick_track_changes(created=created)
+
+
+class TestTheSetterTimeCheck(unittest.TestCase):
+    """Owner ruling "Setter-time check": Confirm Production is refused while the Track Changes Property Setter was
+    created or modified at or after the round's request row: the record since that request may be incomplete."""
+
+    def the_sites_sequence(self, s, created=True):
+        name = s.add(owner="u-planner2")
+        s.act("u-planner", name, W.REQUEST)  # 1. recorded
+        track_changes_off(s)  # 2. unticked
+        s.act("u-prod", name, W.SEND_BACK)  # 3. not recorded
+        s.act("u-all", name, W.REQUEST)  # not recorded
+        track_changes_back_on(s, created=created)  # 4. ticked again
+        return name
+
+    def test_the_site_run_sequence_is_refused(self):
+        for created in (True, False):  # made anew (creation), or only changed (modified)
+            with self.subTest(created=created), Site() as s:
+                name = self.the_sites_sequence(s, created)
+                with self.assertRaises(fw.WorkflowPermissionError) as caught:
+                    s.act("u-all", name, W.CONFIRM_PRODUCTION)  # 5.
+                self.assertIn("was changed after its confirmation was requested", str(caught.exception))
+                self.assertEqual(s.row(name)["workflow_state"], W.AWAIT_PRODUCTION)
+
+    def test_a_request_after_the_retick_passes(self):
+        with Site() as s:
+            name = self.the_sites_sequence(s)
+            s.act("u-prod", name, W.SEND_BACK)  # the way out, now recorded
+            s.act("u-planner", name, W.REQUEST)  # newer than the setter
+            s.act("u-all", name, W.CONFIRM_PRODUCTION)
+            self.assertEqual(s.row(name)["workflow_state"], W.CONFIRMED)
+        with Site() as s:
+            name = self.the_sites_sequence(s)
+            s.act("u-prod", name, W.SEND_BACK)
+            s.act("u-all", name, W.REQUEST)  # the both-roles user's own request, now recorded
+            with self.assertRaises(fw.WorkflowPermissionError) as caught:
+                s.act("u-all", name, W.CONFIRM_PRODUCTION)
+            self.assertIn("you requested its confirmation", str(caught.exception))
+
+    def test_a_setter_older_than_the_request_changes_nothing(self):
+        with Site() as s:
+            s.retick_track_changes()  # enable's setter, made before the plan
+            name = requested(s, owner="u-planner2", requester="u-planner")
+            s.act("u-all", name, W.CONFIRM_PRODUCTION)
+            self.assertEqual(s.row(name)["workflow_state"], W.CONFIRMED)
+
+
 class TestTheMessages(unittest.TestCase):
     def tr(self, text, *a, **k):
         return f"[es]{text}" if k.get("lang") == "es" else text
@@ -329,12 +382,30 @@ class TestTheMessages(unittest.TestCase):
             lost = s.add(state=W.AWAIT_PRODUCTION, requested_by=False)
             self.assertNotIn("Track Changes", self.caught(s, "u-prod", lost))
 
+    def test_the_setter_time_message(self):
+        with Site() as s:
+            name = TestTheSetterTimeCheck().the_sites_sequence(s)
+            self.assertEqual(
+                self.caught(s, "u-all", name),
+                f"[es]{W.SETTER_NEWER_TEXT}".format(name, "[es]Manufacturing Manager", "[es]Planeacion")
+                + " / "
+                + W.SETTER_NEWER_TEXT.format(name, "Manufacturing Manager", "Planeacion"),
+            )
+
     def test_every_text_has_its_spanish_row(self):
         path = os.path.join(os.path.dirname(HERE), "rnd_warehouse_management", "translations", "es.csv")
         import csv
 
         keys = {r[0]: r[1] for r in csv.reader(open(path, encoding="utf-8"))}
-        for text in (W.REQUESTER_TEXT, W.EDITOR_TEXT, W.NO_RECORD_TEXT, W.TRACK_OFF_TEXT, W.TRACK_OFF_ENABLE_TEXT):
+        for text in (
+            W.REQUESTER_TEXT,
+            W.EDITOR_TEXT,
+            W.NO_RECORD_TEXT,
+            W.TRACK_OFF_TEXT,
+            W.TRACK_OFF_ENABLE_TEXT,
+            W.SETTER_NEWER_TEXT,
+            W.RECORDED_DELETED,
+        ):
             self.assertIn(text, keys)
             self.assertEqual(keys[text].count("{"), text.count("{"))
 

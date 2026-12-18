@@ -280,6 +280,8 @@ class Site:
         self.events = []
         self.comments = []
         self.versions = []
+        self.clock_n = 0
+        self.track_setter = None  # TASKS-541 setter-time check: the Track Changes Property Setter (creation, modified)
         self.record = []  # TASKS-541: the Version rows as the site stores them (owner, data), read back by get_all
         self.inserted = []  # Workflow Action rows made by create_workflow_actions_for_roles
         self.actions = []  # Workflow Action rows: name, reference_doctype, reference_name, workflow_state, status, roles
@@ -351,6 +353,28 @@ class Site:
         self.store[name].update(more)
         return name
 
+    def db(self):
+        db = mock.MagicMock(_disable_transaction_control=0)
+        fallback = db.get_value
+
+        def get_value(doctype, filters=None, fieldname="name", *a, **k):
+            if doctype == "Property Setter" and filters == W.TRACK_FILTERS:
+                return frappe._dict(self.track_setter) if self.track_setter else None
+            return fallback(doctype, filters, fieldname, *a, **k)
+
+        db.get_value = mock.MagicMock(side_effect=get_value)
+        return db
+
+    def clock(self):
+        """The site's one clock for Version rows and the Track Changes setter (creation / modified)."""
+        self.clock_n += 1
+        return self.clock_n
+
+    def retick_track_changes(self, created=True):
+        """Customize Form ticks Track Changes again: its setter made anew (creation) or changed (modified)."""
+        now = self.clock()
+        self.track_setter = dict(creation=now if created else 0, modified=now)
+
     def put_version(self, name, owner, changed, **data):
         self.record.append(
             dict(
@@ -358,7 +382,7 @@ class Site:
                 ref_doctype=W.DOCTYPE,
                 docname=name,
                 owner=owner,
-                creation=len(self.record) + 1,
+                creation=self.clock(),
                 data=json.dumps(dict(changed=changed, added=[], removed=[], row_changed=[], **data)),
             )
         )
@@ -524,7 +548,7 @@ class Site:
                 side_effect=lambda user=None: sorted(USERS.get(user or frappe.session.user, set()) | {"All", "Guest"}),
             ),
             mock.patch.object(frappe, "get_doc_hooks", side_effect=lambda: self.doc_events),
-            mock.patch.object(frappe, "db", mock.MagicMock(_disable_transaction_control=0)),
+            mock.patch.object(frappe, "db", self.db()),
             mock.patch.object(frappe, "publish_progress", lambda *a, **k: None),
             mock.patch.object(frappe, "log_error", lambda *a, **k: None),
             mock.patch.object(frappe, "get_system_settings", return_value=0),
