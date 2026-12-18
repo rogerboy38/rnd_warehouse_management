@@ -449,11 +449,24 @@ TRACK_OFF_ENABLE_TEXT = (
 
 
 def track_changes_blocked():
-    """The Property Setter that keeps Track Changes off on the plan, else None (on, or off with no setter: then
-    `turn_on_track_changes` makes one)."""
+    """The Property Setter that keeps Track Changes off on the plan, else None (on, or a first enable: off with no
+    setter and none recorded, then `turn_on_track_changes` makes one). Customize Form's untick does not leave a setter
+    saying 0: it DELETES this module's setter (the DocType's own value is 0 already), so a recorded setter that no
+    longer exists is the same deliberate setting and blocks too (named as recorded)."""
     if track_changes_on():
         return None
-    return frappe.db.get_value("Property Setter", TRACK_FILTERS, "name") or None
+    return frappe.db.get_value("Property Setter", TRACK_FILTERS, "name") or perm_rows.stored_default(TRACK_KEY) or None
+
+
+def track_changes_setter_status():
+    """(this module's setter, recorded but missing): read from the stored records, never naming a setter that is
+    gone."""
+    recorded = perm_rows.stored_default(TRACK_KEY)
+    if not recorded:
+        return None, None
+    if frappe.db.exists("Property Setter", recorded):
+        return recorded, None
+    return None, recorded
 
 
 def turn_on_track_changes():
@@ -718,7 +731,8 @@ def status():
             if frappe.db.exists("Custom Field", {"dt": DOCTYPE, "fieldname": f})
         ],
         "track_changes": track_changes_on(),
-        "track_changes_setter_of_this_module": perm_rows.stored_default(TRACK_KEY),
+        "track_changes_setter_of_this_module": track_changes_setter_status()[0],
+        "track_changes_setter_recorded_but_missing": track_changes_setter_status()[1],
         "plans": [],
         "rights_from": "Custom DocPerm"
         if frappe.db.exists("Custom DocPerm", {"parent": DOCTYPE})

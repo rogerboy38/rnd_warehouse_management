@@ -463,6 +463,31 @@ class TestTrackChangesOff(unittest.TestCase):
             self.assert_refused(site, said, out, ps["name"])
             self.assertFalse(W.status()["track_changes"])
 
+    def test_unticked_in_customize_form_deletes_this_modules_setter(self):
+        """The site run (TASKS-541): Customize Form's untick (save_customization) DELETES this module's setter,
+        because the DocType's own track_changes is 0; the record of it stays. Its exact effect, here."""
+        with RecordSite([WO_WORKFLOW]) as site, mock.patch.object(W.perm_rows, "grant"):
+            self.enable()
+            ps = site.find("Property Setter", TRACK)
+            del site.records[("Property Setter", ps["name"])]
+            self.assertFalse(W.track_changes_on())
+            site.writes = []
+            out, said = self.enable()
+            self.assert_refused(site, said, out, ps["name"])
+            st = W.status()
+            self.assertIsNone(st["track_changes_setter_of_this_module"])  # never names a setter that is gone
+            self.assertEqual(st["track_changes_setter_recorded_but_missing"], ps["name"])
+
+    def test_status_names_this_modules_setter_while_it_exists(self):
+        with RecordSite([WO_WORKFLOW]) as site, mock.patch.object(W.perm_rows, "grant"):
+            self.enable()
+            st = W.status()
+            name = site.find("Property Setter", TRACK)["name"]
+            self.assertEqual(
+                (st["track_changes_setter_of_this_module"], st["track_changes_setter_recorded_but_missing"]),
+                (name, None),
+            )
+
     def test_off_without_a_setter_enable_turns_it_on(self):
         with RecordSite([WO_WORKFLOW]) as site, mock.patch.object(W.perm_rows, "grant"):
             out, _said = self.enable()
