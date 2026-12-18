@@ -290,18 +290,31 @@ class TestASendBackClosesTheSourceStatesRow(unittest.TestCase):
                     s.act(user, name, W.SEND_BACK)
                     self.assertEqual(s.row(name)["workflow_state"], W.DRAFT)
                     got = {a["name"]: (a["status"], a.get("completed_by")) for a in s.actions}
+                    # SF2: the Planner's Draft row made again (Draft's own was Completed at the first request)
                     self.assertEqual(
                         got,
-                        {"WA-1": ("Completed", None), "WA-2": ("Completed", user), "WA-3": ("Open", None)},
+                        {
+                            "WA-1": ("Completed", None),
+                            "WA-2": ("Completed", user),
+                            "WA-3": ("Open", None),
+                            "WA-NEW-4": ("Open", None),
+                        },
                     )
-                    self.assertEqual(s.actions[1]["completed_by_role"], sorted(W.acting_roles(state))[0])
+                    self.assertEqual(s.actions[1]["completed_by_role"], MM)  # Frappe's: the role that sent it back
+                    new = s.actions[3]
+                    self.assertEqual(
+                        (new["reference_name"], new["workflow_state"], new["roles"]), (name, W.DRAFT, {PL})
+                    )
 
-    def test_a_forward_move_and_a_plain_save_do_not_close_it(self):
+    def test_a_forward_move_completes_it_frappes_way_a_plain_save_does_not(self):
         with Site() as s:
             name = at(s, W.AWAIT_PRODUCTION)
             self.seed(s, name, W.AWAIT_PRODUCTION)
-            s.act("u-prod", name, W.CONFIRM_PRODUCTION)  # Frappe's own "*" hook completes it (not run here)
-            self.assertEqual(s.actions[1]["status"], "Open")
+            s.act("u-prod", name, W.CONFIRM_PRODUCTION)  # Frappe's own update_completed_workflow_actions, run here
+            self.assertEqual(
+                (s.actions[1]["status"], s.actions[1]["completed_by"], s.actions[1]["completed_by_role"]),
+                ("Completed", "u-prod", MM),
+            )
         with Site() as s:
             name = at(s, W.CONFIRMED)
             self.seed(s, name, W.CONFIRMED)

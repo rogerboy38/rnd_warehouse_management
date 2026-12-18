@@ -150,6 +150,8 @@ class TestEnableOverTheTwoStepVersion(unittest.TestCase):
                     {
                         "WA-02": ("PP-9999-001", W.AWAIT_PRODUCTION, [MM]),
                         "WA-04": ("PP-9999-003", W.CONFIRMED, [MM, PL]),
+                        # SF2: the promoted plan's row, as Frappe's create_workflow_actions_for_roles builds it
+                        "WA-NEW-09": ("PP-9999-002", W.CONFIRMED, [MM, PL]),
                     },
                 )
                 # no Open row names a role that cannot act, or a state its plan is not in
@@ -158,7 +160,10 @@ class TestEnableOverTheTwoStepVersion(unittest.TestCase):
                     self.assertTrue(roles and set(roles) <= set(W.acting_roles(state)), name)
                 rows_before, roles_before = before[2]
                 rows_after, roles_after = site.actions()
-                changed = {b[0]: (b, a) for b, a in zip(rows_before, rows_after, strict=True) if a != b}
+                self.assertEqual([r[0] for r in rows_after[len(rows_before) :]], ["WA-NEW-09"])  # one row added, last
+                changed = {
+                    b[0]: (b, a) for b, a in zip(rows_before, rows_after[: len(rows_before)], strict=True) if a != b
+                }
                 self.assertEqual(sorted(changed), ["WA-03", "WA-05"])  # the rows of the removed state, closed
                 for name in ("WA-03", "WA-05"):
                     b, a = changed[name]
@@ -167,7 +172,11 @@ class TestEnableOverTheTwoStepVersion(unittest.TestCase):
                 # the permitted roles: only the Quality role's child rows of the two Open rows went
                 gone = sorted(set(roles_before) - set(roles_after))
                 self.assertEqual(sorted((r[1], r[4]) for r in gone), [("WA-02", quality), ("WA-04", quality)])
-                self.assertEqual(set(roles_after) - set(roles_before), set())
+                self.assertEqual(
+                    sorted((r[1], r[4]) for r in set(roles_after) - set(roles_before)),
+                    [("WA-NEW-09", MM), ("WA-NEW-09", PL)],
+                )
+                self.assertEqual(out["workflow_actions"]["opened"], ["PP-9999-002"])
                 self.assertEqual(sorted(out["workflow_actions"]["closed"]), ["WA-03", "WA-05"])
                 self.assertEqual(sorted(out["workflow_actions"]["removed"]), [("WA-02", quality), ("WA-04", quality)])
                 # the other DocType's row is not this module's
@@ -180,10 +189,8 @@ class TestEnableOverTheTwoStepVersion(unittest.TestCase):
             with site:
                 for role in QUALITY_ROLES:
                     self.assertEqual(set(visible_to(site, [role])) - {"WA-08"}, set())  # no plan's row
-                self.assertEqual(set(visible_to(site, [MM])), {"WA-02", "WA-04"})
-                self.assertEqual(set(visible_to(site, [PL])), {"WA-04"})
-                # the promoted plan: no Open row (its Awaiting Quality row closed; Frappe makes rows only in a save)
-                self.assertNotIn("PP-9999-002", {ref for ref, _s, _r in open_rows(site).values()})
+                self.assertEqual(set(visible_to(site, [MM])), {"WA-02", "WA-04", "WA-NEW-09"})
+                self.assertEqual(set(visible_to(site, [PL])), {"WA-04", "WA-NEW-09"})  # the promoted plan, to submit
 
     def test_no_version_and_no_save_for_the_move(self):
         for _quality, site, _before, _out in self.each():
@@ -198,7 +205,7 @@ class TestEnableOverTheTwoStepVersion(unittest.TestCase):
                 out = W.enable()
                 self.assertEqual(site.state(), once)
                 self.assertEqual(out["moved_from_awaiting_quality"], [])
-                self.assertEqual(out["workflow_actions"], {"closed": [], "removed": []})
+                self.assertEqual(out["workflow_actions"], {"closed": [], "removed": [], "opened": []})
                 self.assertEqual([w for w in site.writes if w[0].startswith("sql")], [])
 
     def test_a_fault_at_any_write_leaves_the_site_as_it_was(self):

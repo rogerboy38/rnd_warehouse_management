@@ -48,6 +48,11 @@ TASKS-537 item 4): `enable` puts the record back as it must be (no Awaiting Qual
 the Quality rows an earlier `enable` recorded, moves each draft in Awaiting Quality to Confirmed (Production had
 confirmed it; a plain UPDATE: no save, `modified` and the confirmer kept), and tidies the Open Workflow Action rows.
 The Workflow State master "Awaiting Quality" stays (a master, used by no transition).
+
+WORKFLOW ACTION ROWS (SF2 owner ruling, TASKS-537): Frappe makes a plan's Open row for a state only on its FIRST visit
+of that state. After every move (transition, send-back, reset) `on_update` keeps the rows as Frappe keeps them on a
+first visit (`keep_actions_current`), and `enable` gives every waiting draft without an Open row its row. Insert only,
+no mail.
 """
 
 import frappe
@@ -504,8 +509,8 @@ PROMOTE_WHERE = "where `docstatus` = 0 and `workflow_state` = %(state)s"
 def promote_awaiting_quality():
     """Ruling 81: a draft left in Awaiting Quality (the two-step versions) had Production's confirmation; it becomes
     Confirmed. A plain UPDATE: no save, no hook, no Version, `modified` and the confirmer untouched. Its Open row of
-    Awaiting Quality is closed by `tidy_workflow_actions`; no Open row of Confirmed is made for it (Frappe makes one
-    only in a save; the form's buttons come from the workflow, not from these rows). Returns the plans moved."""
+    Awaiting Quality is closed by `tidy_workflow_actions`; `enable` then gives it the Open row of Confirmed Frappe
+    would have made (`open_missing_actions_of_waiting_plans`). Returns the plans moved."""
     if not frappe.db.has_column(DOCTYPE, STATE_FIELD):
         return []
     names = [
@@ -564,6 +569,7 @@ def enable():
     promoted = promote_awaiting_quality()  # before the mapping, which would send them to Draft (no such state now)
     mapped = map_existing_plans(reset_drafts=not was_on)
     actions = tidy_workflow_actions()
+    actions["opened"] = open_missing_actions_of_waiting_plans()  # SF2: after the tidy, the promoted plans included
     after = plan_states()
     say(f"plans before enable (docstatus, state, plans): {before}")
     say(f"plans after enable (docstatus, state, plans): {after}")
@@ -737,11 +743,75 @@ def watched_changes(before, doc):
     return [f for f in (*WATCHED_FIELDS, *WATCHED_TABLES) if f in hit]
 
 
+def keep_actions_current(doc, stored):
+    """The plan moved from `stored` to its state now (a transition, a send-back, a reset): its Workflow Action rows
+    kept as Frappe keeps them on a FIRST visit of a state (`process_workflow_actions`), on every visit (SF2 owner
+    ruling, TASKS-537). Frappe's own step skips a state the plan visited before (`is_workflow_action_already_created`
+    counts Completed rows), so after a send-back or a reset the confirmer's inbox would never show the plan again.
+
+    This hook runs BEFORE Frappe's "*" on_update (`Document.hook` composes the DocType's handlers first, then "*"):
+    1. Frappe's own `update_completed_workflow_actions` (the actor's Open row, matched by the role that let them in);
+    2. the plan's Open rows of `stored` still left, closed (`close_open_actions`): a send-back or a reset;
+    3. no Open row of the new state: one made by Frappe's own `create_workflow_actions_for_roles`, for the roles of
+       `get_next_possible_transitions` (`open_missing_action`). Frappe's step then finds it and returns at once.
+    Insert only: no mail (Frappe mails only when the record's `send_email_alert` and the state's `send_email` are
+    set; this record keeps both 0, and this function never calls the mail step)."""
+    from frappe.workflow.doctype.workflow_action import workflow_action as wa
+
+    wa.update_completed_workflow_actions(doc, workflow=WORKFLOW, workflow_state=doc.get(STATE_FIELD))
+    close_open_actions(doc, stored)
+    open_missing_action(doc)
+
+
+def open_missing_action(doc):
+    """An Open Workflow Action for the plan in its current state, as Frappe makes it on a first visit, when it has
+    none: the roles of the state's next transitions (Frappe's `get_next_possible_transitions`, conditions and optional
+    states as Frappe reads them), inserted by Frappe's `create_workflow_actions_for_roles`. Returns the state a row
+    was made for, else None."""
+    from frappe.workflow.doctype.workflow_action import workflow_action as wa
+
+    state = doc.get(STATE_FIELD)
+    if not state:
+        return None
+    exists = frappe.get_all(
+        "Workflow Action",
+        filters={
+            "reference_doctype": DOCTYPE,
+            "reference_name": doc.get("name"),
+            "workflow_state": state,
+            "status": "Open",
+        },
+        pluck="name",
+        limit=1,
+    )
+    if exists:
+        return None
+    roles = {t.allowed for t in wa.get_next_possible_transitions(WORKFLOW, state, doc)}
+    if not roles:
+        return None
+    wa.create_workflow_actions_for_roles(roles, doc)
+    return state
+
+
+def open_missing_actions_of_waiting_plans():
+    """`enable`: every draft plan Awaiting Production or Confirmed (the ones moved from Awaiting Quality included)
+    with no Open row of its state gets the one Frappe would make (`open_missing_action`). Returns the plans."""
+    rows = frappe.db.sql(
+        "select name, workflow_state from `tabProduction Plan` where docstatus = 0 and workflow_state in %(states)s"
+        " order by name",
+        {"states": WAITING},
+    )
+    made = []
+    for name, state in rows:
+        if open_missing_action(frappe._dict(doctype=DOCTYPE, name=name, **{STATE_FIELD: state})):
+            made.append(name)
+    return made
+
+
 def close_open_actions(doc, state):
-    """The plan's Open Workflow Action rows of `state` (the waiting state it left by a reset) closed the way Frappe
-    closes one on a transition: `update_completed_workflow_actions_using_role` (status Completed, completed_by the
-    user, completed_by_role the row's permitted role). Frappe's own "*" on_update (`process_workflow_actions`) ran
-    before this hook, with the plan still in `state`, so it left them Open. Returns the rows closed."""
+    """The plan's Open Workflow Action rows of `state` (the state it left by a send-back or a reset) closed the way
+    Frappe closes one on a transition: `update_completed_workflow_actions_using_role` (status Completed, completed_by
+    the user, completed_by_role the row's first permitted role). Returns the rows closed."""
     from frappe.workflow.doctype.workflow_action import workflow_action as wa
 
     closed = []
@@ -785,18 +855,16 @@ def on_update(doc, method=None):
     if not before:
         return
     stored = before.get(STATE_FIELD)
-    if stored in WAITING and doc.get(STATE_FIELD) == DRAFT:
-        # a send-back: Frappe's "*" on_update completes nothing when a Draft row exists already (always so once the
-        # plan was requested), so the source state's Open row would stay; closed as the reset closes it
-        close_open_actions(doc, stored)
+    if doc.get(STATE_FIELD) != stored:  # a move: a workflow transition, a send-back
+        keep_actions_current(doc, stored)
         return
-    if stored not in WAITING or doc.get(STATE_FIELD) != stored:
-        return  # not waiting, or the save is a workflow transition
+    if stored not in WAITING:
+        return
     changed = watched_changes(before, doc)
     if not changed:
         return
     doc.db_set({STATE_FIELD: DRAFT, CONFIRMER_FIELD: None}, update_modified=False)
-    close_open_actions(doc, stored)
+    keep_actions_current(doc, stored)
     english = ", ".join(WATCHED_TABLES.get(f) or WATCHED_FIELDS[f] for f in changed)
     spanish = ", ".join(_(WATCHED_TABLES.get(f) or WATCHED_FIELDS[f], lang="es") for f in changed)
     frappe.msgprint(

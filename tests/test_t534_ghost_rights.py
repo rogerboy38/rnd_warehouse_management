@@ -58,6 +58,35 @@ class Fault(Exception):
     pass
 
 
+class GhostAction(frappe._dict):
+    """A Workflow Action as Frappe's create_workflow_actions_for_roles builds it; its insert is SQL on the SQLite tables
+    (each statement a counted write, so a fault can cut between them)."""
+
+    def __init__(self, site, data):
+        super().__init__(data, permitted_roles=[])
+        self.__dict__["site"] = site
+
+    def append(self, field, row):
+        self[field].append(row)
+
+    def insert(self, ignore_permissions=False):
+        site = self.__dict__["site"]
+        n = site.sqlite.con.execute("select count(*) from `tabWorkflow Action`").fetchone()[0] + 1
+        name = f"WA-NEW-{n:02d}"
+        site.sql(
+            "insert into `tabWorkflow Action` (name, reference_doctype, reference_name, workflow_state, status)"
+            " values (%s, %s, %s, %s, %s)",
+            (name, self.reference_doctype, self.reference_name, self.workflow_state, self.status),
+        )
+        for i, row in enumerate(self.permitted_roles):
+            site.sql(
+                "insert into `tabWorkflow Action Permitted Role` values (%s, %s, 'Workflow Action', 'permitted_roles', %s)",
+                (f"{name}-r{i}", name, row["role"]),
+            )
+        self.name = name
+        return self
+
+
 class GhostSite:
     """One transactional site: RecordSite's records, PermSite's Custom DocPerm table, SQLite plans, tabDefaultValue;
     the defaults cache survives a rollback."""
@@ -155,11 +184,39 @@ class GhostSite:
         self.wrote("set_value", dt, name, field)
 
     def get_all(self, dt, *a, **k):
+        if dt == "Workflow Action":  # TASKS-537 SF2: the SQLite table, equality filters
+            filters = k.get("filters") or (a[0] if a else {})
+            cols = list(filters)
+            query = "select name from `tabWorkflow Action`" + (
+                " where " + " and ".join(f"`{c}` = ?" for c in cols) if cols else ""
+            )
+            names = [r[0] for r in self.sqlite.con.execute(query + " order by name", [filters[c] for c in cols])]
+            return (
+                names[: k.get("limit") or None] if k.get("pluck") == "name" else [frappe._dict(name=n) for n in names]
+            )
+        if dt == "Workflow Transition":  # Frappe's get_allowed_roles / get_next_possible_transitions: the active record
+            wanted = {f: v for f, _op, v in k["filters"]}
+            wf = self.rec.records.get(("Workflow", wanted.pop("parent"))) or {"transitions": []}
+            rows = [frappe._dict(t) for t in wf["transitions"] if all(t.get(f) == v for f, v in wanted.items())]
+            return [r[k["pluck"]] for r in rows] if k.get("pluck") else rows
         return (self.perm if dt in PERM_DOCTYPES else self.rec).get_all(dt, *a, **k)
 
     def get_doc(self, *args, **kwargs):
         dt = args[0]["doctype"] if isinstance(args[0], dict) else args[0]
+        if dt == "Workflow Action" and isinstance(args[0], dict):
+            return GhostAction(self, args[0])  # Frappe's create_workflow_actions_for_roles
         return (self.perm if dt in PERM_DOCTYPES else self.rec).get_doc(*args, **kwargs)
+
+    def workflow_name(self, doctype):  # frappe.model.workflow.get_workflow_name: the active record of the DocType
+        r = self.rec.find("Workflow", {"document_type": doctype, "is_active": 1})
+        return r["name"] if r else None
+
+    def cached_value(self, doctype, name, field, *a, **k):
+        if doctype == "Workflow":
+            return (self.rec.find("Workflow", name) or {}).get(field)
+        if doctype == "Workflow Document State":  # get_state_optional_field_value
+            return 0
+        raise AssertionError(f"unexpected get_cached_value {doctype}")
 
     def new_doc(self, dt):
         return self.perm.new_doc(dt)
@@ -248,6 +305,11 @@ class GhostSite:
             ),  # bench execute
             mock.patch("frappe.utils.data.get_system_timezone", return_value="UTC"),  # now_datetime reads it
             mock.patch.object(frappe, "get_all", side_effect=self.get_all),
+            mock.patch(
+                "frappe.workflow.doctype.workflow_action.workflow_action.get_workflow_name",
+                side_effect=self.workflow_name,
+            ),
+            mock.patch.object(frappe, "get_cached_value", side_effect=self.cached_value),
             mock.patch.object(frappe, "new_doc", side_effect=self.new_doc),
             mock.patch.object(frappe, "get_doc", side_effect=self.get_doc),
             mock.patch.object(frappe, "delete_doc", side_effect=self.delete_doc),

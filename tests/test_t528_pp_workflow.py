@@ -244,6 +244,34 @@ class Plan(Document):
             row["modified"] = self._site.tick()
 
 
+WA_MODULE = "frappe.workflow.doctype.workflow_action.workflow_action"
+
+
+class NewAction(frappe._dict):
+    """A Workflow Action as Frappe's create_workflow_actions_for_roles builds it; its insert lands in `site.actions`."""
+
+    def __init__(self, site, data):
+        super().__init__(data, permitted_roles=[])
+        self._site = site
+
+    def append(self, field, row):
+        self[field].append(row)
+
+    def insert(self, ignore_permissions=False):
+        site = self.pop("_site")
+        site.actions.append(
+            dict(
+                name=f"WA-NEW-{len(site.actions) + 1}",
+                reference_doctype=self.reference_doctype,
+                reference_name=self.reference_name,
+                workflow_state=self.workflow_state,
+                status=self.status,
+                roles={r["role"] for r in self.permitted_roles},
+            )
+        )
+        site.inserted.append(site.actions[-1]["name"])
+
+
 class Site:
     """The plans, the users and their roles, the active workflow, and Frappe's real code around them."""
 
@@ -252,6 +280,7 @@ class Site:
         self.events = []
         self.comments = []
         self.versions = []
+        self.inserted = []  # Workflow Action rows made by create_workflow_actions_for_roles
         self.actions = []  # Workflow Action rows: name, reference_doctype, reference_name, workflow_state, status, roles
         self.track_changes = track_changes
         self.n = 0
@@ -330,6 +359,8 @@ class Site:
         first = args[0] if args else kwargs
         if isinstance(first, Document):
             return first
+        if isinstance(first, dict) and first.get("doctype") == "Workflow Action":
+            return NewAction(self, first)  # Frappe's create_workflow_actions_for_roles
         if isinstance(first, dict):
             data = dict(first)
             return Plan(self, data)
@@ -360,14 +391,41 @@ class Site:
         return frappe._dict(name=doctype, show_title_field_in_link=0)  # Workflow State, User: as in their JSON
 
     def get_all(self, doctype, filters=None, pluck=None, **k):
+        if doctype == "Workflow Transition":  # Frappe's get_allowed_roles / get_next_possible_transitions
+            wanted = {f: v for f, _op, v in filters}
+            assert wanted.pop("parent") == self.workflow.name
+            rows = [frappe._dict(t) for t in self.workflow.transitions if all(t.get(f) == v for f, v in wanted.items())]
+            return [r[pluck] for r in rows] if pluck else rows
         if doctype == "Workflow Action":
             rows = [a for a in self.actions if all(a.get(f) == v for f, v in (filters or {}).items())]
+            rows = rows[: k.get("limit") or None]
         elif doctype == "Workflow Action Permitted Role":
             (action,) = [a for a in self.actions if a["name"] == filters["parent"]]
             rows = [{"role": r} for r in sorted(action["roles"])][: k.get("limit") or None]
         else:
             raise AssertionError(f"unexpected get_all {doctype}")
         return [r[pluck] for r in rows] if pluck else rows
+
+    def action_by_role(self, doc, allowed_roles):
+        """Frappe's get_workflow_action_by_role (one qb join): an Open row of the plan holding one of the roles, by
+        role, the first."""
+        hits = sorted(
+            (role, a["name"])
+            for a in self.actions
+            if a["reference_doctype"] == doc.get("doctype")
+            and a["reference_name"] == doc.get("name")
+            and a["status"] == "Open"
+            for role in a["roles"]
+            if role in allowed_roles
+        )
+        return [frappe._dict(name=hits[0][1], role=hits[0][0])] if hits else []
+
+    def cached_value(self, doctype, name, field, *a, **k):
+        if doctype == "Workflow":  # get_workflow_state_field, send_email_alert
+            return self.workflow.get(field) if field != "workflow_state_field" else "workflow_state"
+        if doctype == "Workflow Document State":  # get_state_optional_field_value
+            return 0
+        raise AssertionError(f"unexpected get_cached_value {doctype}")
 
     def complete_action(self, user, workflow_action):
         """Frappe's update_completed_workflow_actions_using_role, on the rows here (its body is one qb UPDATE)."""
@@ -423,6 +481,9 @@ class Site:
                 "frappe.workflow.doctype.workflow_action.workflow_action.update_completed_workflow_actions_using_role",
                 side_effect=self.complete_action,
             ),
+            mock.patch(WA_MODULE + ".get_workflow_action_by_role", side_effect=self.action_by_role),
+            mock.patch(WA_MODULE + ".get_workflow_name", side_effect=self.workflow_name),
+            mock.patch.object(frappe, "get_cached_value", side_effect=self.cached_value),
             mock.patch.object(
                 frappe,
                 "get_roles",

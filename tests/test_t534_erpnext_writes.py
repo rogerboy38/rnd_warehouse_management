@@ -175,7 +175,7 @@ class ErpSite(Site):
 
     def get_doc(self, *args, **kwargs):
         first = args[0] if args else kwargs
-        if isinstance(first, dict):
+        if isinstance(first, dict) and first.get("doctype") != "Workflow Action":
             return ErpPlan(self, dict(first))
         if first == W.DOCTYPE:
             name = args[1]
