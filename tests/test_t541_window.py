@@ -85,6 +85,31 @@ class TestTheWindowIsClosed(unittest.TestCase):
             self.assertEqual(s.row(name)["workflow_state"], W.AWAIT_QUALITY)
 
 
+class TestAMissingRecordInTheWindowFailsClosed(unittest.TestCase):
+    """Ruling 84 through Awaiting Quality: the newest move must be the one into the stored state, and the move before
+    the Awaiting Quality rows must be the request (into Awaiting Production)."""
+
+    def assert_closed(self, s, name):
+        with self.assertRaises(fw.WorkflowPermissionError) as caught:
+            s.act("u-qual", name, "Confirm Quality")
+        self.assertIn("the record of who requested its confirmation is missing", str(caught.exception))
+        self.assertEqual(s.row(name)["workflow_state"], W.AWAIT_QUALITY)
+
+    def test_the_move_into_awaiting_quality_has_no_row(self):
+        with window_site() as s:
+            name = s.add(owner="u-planner", state=W.AWAIT_PRODUCTION)  # its request row only
+            s.store[name].update({"workflow_state": W.AWAIT_QUALITY, W.CONFIRMER_FIELD: "u-prod"})  # an UPDATE
+            self.assert_closed(s, name)
+
+    def test_before_awaiting_quality_a_move_that_is_no_request(self):
+        with window_site() as s:
+            name = s.add(owner="u-planner", requested_by=False)
+            s.put_version(name, "u-planner", [["workflow_state", W.CONFIRMED, W.DRAFT]])
+            s.put_version(name, "u-prod", [["workflow_state", W.AWAIT_PRODUCTION, W.AWAIT_QUALITY]])
+            s.store[name].update({"workflow_state": W.AWAIT_QUALITY, W.CONFIRMER_FIELD: "u-prod"})
+            self.assert_closed(s, name)
+
+
 class TestNothingChangesOnAOneStepSite(unittest.TestCase):
     def test_no_state_or_transition_reaches_awaiting_quality(self):
         self.assertNotIn(W.AWAIT_QUALITY, {r["state"] for r in W.spec_states()})
