@@ -275,11 +275,12 @@ class NewAction(frappe._dict):
 class Site:
     """The plans, the users and their roles, the active workflow, and Frappe's real code around them."""
 
-    def __init__(self, active=True, hooks_on=True, workflow=None, extra_rows=None, track_changes=0):
+    def __init__(self, active=True, hooks_on=True, workflow=None, extra_rows=None, track_changes=1):
         self.store = {}
         self.events = []
         self.comments = []
         self.versions = []
+        self.record = []  # TASKS-541: the Version rows as the site stores them (owner, data), read back by get_all
         self.inserted = []  # Workflow Action rows made by create_workflow_actions_for_roles
         self.actions = []  # Workflow Action rows: name, reference_doctype, reference_name, workflow_state, status, roles
         self.track_changes = track_changes
@@ -327,8 +328,15 @@ class Site:
         self.n += 1
         return f"2026-12-16 10:00:{self.n:02d}.000000"
 
-    def add(self, owner="u-planner", state=W.DRAFT, docstatus=0, by=None, **more):
+    def add(self, owner="u-planner", state=W.DRAFT, docstatus=0, by=None, requested_by=None, **more):
+        """A plan as stored. In a state past the request, its Version rows as the workflow wrote them (TASKS-541):
+        the request by `requested_by` (default the creator), then the Production steps by `by` (default u-prod).
+        requested_by=False: no row (a plan moved without a record)."""
         name = f"PP-9999-{len(self.store) + 1:03d}"
+        if docstatus == 0 and requested_by is not False and state in (W.AWAIT_PRODUCTION, W.AWAIT_QUALITY, W.CONFIRMED):
+            self.put_version(name, requested_by or owner, [["workflow_state", W.DRAFT, W.AWAIT_PRODUCTION]])
+            if state != W.AWAIT_PRODUCTION:
+                self.put_version(name, by or "u-prod", [["workflow_state", W.AWAIT_PRODUCTION, state]])
         self.store[name] = dict(
             name=name,
             owner=owner,
@@ -342,6 +350,30 @@ class Site:
         )
         self.store[name].update(more)
         return name
+
+    def put_version(self, name, owner, changed, **data):
+        self.record.append(
+            dict(
+                name=f"VER-{len(self.record) + 1:03d}",
+                ref_doctype=W.DOCTYPE,
+                docname=name,
+                owner=owner,
+                creation=len(self.record) + 1,
+                data=json.dumps(dict(changed=changed, added=[], removed=[], row_changed=[], **data)),
+            )
+        )
+
+    def save_version_row(self, version, **k):
+        """Frappe's Version.insert, as the site stores it: the owner is the session user."""
+        self.versions.append((version.ref_doctype, version.docname, version.get_data()))
+        data = version.get_data()
+        self.put_version(
+            version.docname,
+            frappe.session.user,
+            data.pop("changed", []),
+            **{k: v for k, v in data.items() if k not in ("added", "removed", "row_changed")},
+        )
+        self.record[-1]["data"] = version.data
 
     def write(self, doc):
         row = {k: doc.__dict__.get(k) for k in DATA_FIELDS}
@@ -396,6 +428,10 @@ class Site:
             assert wanted.pop("parent") == self.workflow.name
             rows = [frappe._dict(t) for t in self.workflow.transitions if all(t.get(f) == v for f, v in wanted.items())]
             return [r[pluck] for r in rows] if pluck else rows
+        if doctype == "Version":  # newest first, as `order_by="creation desc, name desc"` reads them
+            assert k.get("order_by") == "creation desc, name desc", k
+            rows = [r for r in reversed(self.record) if all(r.get(f) == v for f, v in filters.items())]
+            return [frappe._dict((f, r[f]) for f in k["fields"]) for r in rows]
         if doctype == "Workflow Action":
             rows = [a for a in self.actions if all(a.get(f) == v for f, v in (filters or {}).items())]
             rows = rows[: k.get("limit") or None]
@@ -424,6 +460,8 @@ class Site:
         if doctype == "Workflow":  # get_workflow_state_field, send_email_alert
             return self.workflow.get(field) if field != "workflow_state_field" else "workflow_state"
         if doctype == "Workflow Document State":  # get_state_optional_field_value
+            return 0
+        if doctype == "User" and field == "follow_created_documents":  # Document.insert, outside install
             return 0
         raise AssertionError(f"unexpected get_cached_value {doctype}")
 
@@ -470,11 +508,7 @@ class Site:
             mock.patch.object(
                 frappe, "get_installed_apps", lambda **k: ["frappe", "erpnext", "rnd_warehouse_management"]
             ),  # `_save` sets flags.ignore_version = frappe.in_test
-            mock.patch.object(
-                Version,
-                "insert",
-                lambda version, **k: self.versions.append((version.ref_doctype, version.docname, version.get_data())),
-            ),
+            mock.patch.object(Version, "insert", lambda version, **k: self.save_version_row(version)),
             mock.patch.object(frappe, "get_meta", side_effect=self.get_meta),
             mock.patch.object(frappe, "get_all", side_effect=self.get_all),
             mock.patch(
@@ -779,7 +813,7 @@ class TestTheConfirmations(unittest.TestCase):
                 doc.save()
 
     def test_an_amended_plan_starts_again_from_draft(self):
-        with Site() as s:
+        with Site(track_changes=0) as s:  # save_version would compare with the amended plan, not stored here
             s.as_user("u-planner")
             doc = s.new_doc(
                 W.DOCTYPE, amended_from="PP-9999-OLD", workflow_state="Cancelled", **{W.CONFIRMER_FIELD: "u-prod"}
@@ -942,10 +976,15 @@ class TestVersionsOnceTrackChangesIsOn(unittest.TestCase):
             self.assertEqual(last["workflow_state"], ("Confirmed", "Submitted"))
             self.assertEqual(last["docstatus"], (0, 1))
 
-    def test_with_track_changes_off_no_version(self):
-        with Site() as s:
-            s.to_confirmed()
+    def test_with_track_changes_off_no_version_and_the_confirmation_fails_closed(self):
+        with Site(track_changes=0) as s:
+            name = s.add(owner="u-planner")
+            s.act("u-planner", name, W.REQUEST)
             self.assertEqual(s.versions, [])
+            with self.assertRaises(fw.WorkflowPermissionError) as e:  # ruling 84: no record of the request
+                s.act("u-prod", name, W.CONFIRM_PRODUCTION)
+            self.assertIn("the record of who requested its confirmation is missing", str(e.exception))
+            self.assertEqual(s.store[name]["workflow_state"], W.AWAIT_PRODUCTION)
 
     def test_the_workflow_comment_is_the_next_state_name_in_the_actors_language(self):
         # apply_workflow ends with doc.add_comment("Workflow", _(next_state.state)): `_` at that moment, i.e. in the

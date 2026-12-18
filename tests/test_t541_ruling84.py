@@ -1,0 +1,284 @@
+"""TASKS-541 item 1, ruling 84: Confirm Production is refused to the user who made the plan's latest Request
+Confirmation and to the author of the latest change to its watched fields or tables, both read from the plan's
+Version rows; a missing record fails closed. On the plan harness of test_t528_pp_workflow (Frappe 16.17.5's REAL
+workflow, document, Version get_diff and save_version code; Track Changes on, as `enable` sets it).
+
+Run with `python -m pytest tests/test_t541_ruling84.py` from the repository root.
+"""
+
+import json
+import os
+import sys
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import frappe  # noqa: E402
+import frappe.model.workflow as fw  # noqa: E402
+from test_t528_pp_workflow import Site, W, frappe_client, rest_put  # noqa: E402
+
+
+def by_button(s, user, name):
+    s.act(user, name, W.CONFIRM_PRODUCTION)
+
+
+def by_rest(s, user, name):
+    s.as_user(user)
+    rest_put(name, {"workflow_state": W.CONFIRMED, W.CONFIRMER_FIELD: user})
+
+
+def by_set_value(s, user, name):
+    s.as_user(user)
+    frappe_client.set_value(W.DOCTYPE, name, {"workflow_state": W.CONFIRMED, W.CONFIRMER_FIELD: user})
+
+
+def by_bulk_approval(s, user, name):
+    """Frappe's bulk approval of the list (under 20 names: run at once); it catches each failure and logs it."""
+    s.as_user(user)
+    logs = []
+    with mock.patch.object(fw, "print_workflow_log", side_effect=lambda *a: logs.append(a)):
+        fw._bulk_workflow_action([name], W.DOCTYPE, W.CONFIRM_PRODUCTION)
+    if s.row(name)["workflow_state"] != W.CONFIRMED:
+        raise fw.WorkflowPermissionError(f"bulk refused: {logs}")
+
+
+ROUTES = {"button": by_button, "REST save": by_rest, "set_value": by_set_value, "bulk approval": by_bulk_approval}
+
+
+def requested(s, owner="u-planner2", requester="u-all"):
+    name = s.add(owner=owner)
+    s.act(requester, name, W.REQUEST)
+    assert s.row(name)["workflow_state"] == W.AWAIT_PRODUCTION
+    return name
+
+
+def edit(s, user, name, data=None):
+    s.as_user(user)
+    rest_put(name, data or {"reserve_stock": 1})
+
+
+class TestTheRequesterCannotConfirm(unittest.TestCase):
+    def test_vm3_case_planner_and_manager_who_did_not_create_it_by_every_route(self):
+        for route, act in ROUTES.items():
+            with self.subTest(route=route), Site() as s:
+                name = requested(s, owner="u-planner2", requester="u-all")
+                with self.assertRaises(fw.WorkflowPermissionError) as caught:
+                    act(s, "u-all", name)
+                self.assertIn("you requested its confirmation", str(caught.exception))
+                self.assertEqual(
+                    (s.row(name)["workflow_state"], s.row(name)[W.CONFIRMER_FIELD]), (W.AWAIT_PRODUCTION, None)
+                )
+                act(s, "u-prod", name)  # another user with the role: the normal two-person path
+                self.assertEqual(
+                    (s.row(name)["workflow_state"], s.row(name)[W.CONFIRMER_FIELD]), (W.CONFIRMED, "u-prod")
+                )
+
+    def test_administrator_who_requested_it_neither(self):
+        for route, act in ROUTES.items():
+            with self.subTest(route=route), Site() as s:
+                name = requested(s, owner="u-planner", requester="Administrator")
+                with self.assertRaises(fw.WorkflowPermissionError):
+                    act(s, "Administrator", name)
+                self.assertEqual(s.row(name)["workflow_state"], W.AWAIT_PRODUCTION)
+
+    def test_no_rule_on_submit_the_requester_submits_after_another_user_confirms(self):
+        with Site() as s:
+            name = requested(s, owner="u-planner2", requester="u-all")
+            s.act("u-prod", name, W.CONFIRM_PRODUCTION)
+            s.act("u-all", name, W.SUBMIT)  # the requester holds Planeacion
+            self.assertEqual((s.row(name)["workflow_state"], s.row(name)["docstatus"]), (W.SUBMITTED, 1))
+
+    def test_a_confirmer_holding_planeacion_may_submit(self):
+        with Site() as s:
+            name = requested(s, owner="u-planner2", requester="u-planner")
+            s.act("u-all", name, W.CONFIRM_PRODUCTION)  # u-all neither created, requested nor edited it
+            s.act("u-all", name, W.SUBMIT)
+            self.assertEqual((s.row(name)["workflow_state"], s.row(name)[W.CONFIRMER_FIELD]), (W.SUBMITTED, "u-all"))
+
+    def test_the_latest_request_counts_after_a_send_back(self):
+        with Site() as s:
+            name = requested(s, owner="u-planner2", requester="u-all")
+            s.act("u-prod", name, W.SEND_BACK)
+            s.act("u-planner", name, W.REQUEST)  # a new round
+            s.act("u-all", name, W.CONFIRM_PRODUCTION)  # u-all requested only the earlier round
+            self.assertEqual(s.row(name)["workflow_state"], W.CONFIRMED)
+        with Site() as s:
+            name = requested(s, owner="u-planner2", requester="u-planner")
+            s.act("u-prod", name, W.SEND_BACK)
+            s.act("u-all", name, W.REQUEST)
+            with self.assertRaises(fw.WorkflowPermissionError):
+                s.act("u-all", name, W.CONFIRM_PRODUCTION)
+            self.assertEqual(s.row(name)["workflow_state"], W.AWAIT_PRODUCTION)
+
+    def test_the_row_read_is_the_newest_version_moving_workflow_state(self):
+        with Site() as s:
+            name = requested(s, owner="u-planner2", requester="u-all")
+            (row,) = [r for r in s.record if r["docname"] == name]
+            self.assertEqual(row["owner"], "u-all")
+            self.assertEqual(json.loads(row["data"])["changed"], [["workflow_state", W.DRAFT, W.AWAIT_PRODUCTION]])
+            self.assertEqual(W.latest_requester(W.plan_record(name), W.AWAIT_PRODUCTION), "u-all")
+
+
+class TestTheLatestEditorCannotConfirm(unittest.TestCase):
+    def test_the_author_of_the_latest_watched_change_by_every_route(self):
+        for route, act in ROUTES.items():
+            with self.subTest(route=route), Site() as s:
+                name = s.add(owner="u-planner2")
+                edit(s, "u-all", name)  # a watched field, in Draft
+                s.act("u-planner", name, W.REQUEST)
+                with self.assertRaises(fw.WorkflowPermissionError) as caught:
+                    act(s, "u-all", name)
+                self.assertIn("you made the latest change to Reserve Stock", str(caught.exception))
+                self.assertEqual(s.row(name)["workflow_state"], W.AWAIT_PRODUCTION)
+                act(s, "u-prod", name)
+                self.assertEqual(s.row(name)["workflow_state"], W.CONFIRMED)
+
+    def test_a_table_row_change_counts(self):
+        with Site() as s:
+            name = s.add(owner="u-planner2")
+            s.as_user("u-all")
+            doc = frappe.get_doc(W.DOCTYPE, name)
+            doc.po_items[0].planned_qty = "55"
+            doc.save()
+            s.act("u-planner", name, W.REQUEST)
+            with self.assertRaises(fw.WorkflowPermissionError) as caught:
+                s.act("u-all", name, W.CONFIRM_PRODUCTION)
+            self.assertIn("Assembly Items", str(caught.exception))
+
+    def test_only_the_latest_change_counts_and_an_unwatched_change_none(self):
+        with Site() as s:
+            name = s.add(owner="u-planner2")
+            edit(s, "u-all", name)
+            edit(s, "u-planner", name, {"for_warehouse": "Almacen 9999 - X"})  # the latest watched change
+            s.act("u-planner2", name, W.REQUEST)
+            s.act("u-all", name, W.CONFIRM_PRODUCTION)
+            self.assertEqual(s.row(name)["workflow_state"], W.CONFIRMED)
+
+    def test_production_who_edited_after_a_send_back(self):
+        with Site() as s:
+            name = requested(s, owner="u-planner", requester="u-planner")
+            s.act("u-prod", name, W.SEND_BACK)
+            edit(s, "u-prod", name)  # Production holds write on the plan
+            s.act("u-planner", name, W.REQUEST)
+            with self.assertRaises(fw.WorkflowPermissionError):
+                s.act("u-prod", name, W.CONFIRM_PRODUCTION)
+            s.act("u-prod2", name, W.CONFIRM_PRODUCTION)
+            self.assertEqual(s.row(name)[W.CONFIRMER_FIELD], "u-prod2")
+
+    def test_an_edit_while_waiting_resets_and_its_author_cannot_confirm_the_new_request(self):
+        with Site() as s:
+            name = requested(s, owner="u-planner2", requester="u-planner")
+            edit(s, "u-all", name)  # ruling 73: back to Draft
+            self.assertEqual(s.row(name)["workflow_state"], W.DRAFT)
+            s.act("u-planner", name, W.REQUEST)
+            with self.assertRaises(fw.WorkflowPermissionError):
+                s.act("u-all", name, W.CONFIRM_PRODUCTION)
+
+
+class TestAMissingRecordFailsClosed(unittest.TestCase):
+    def assert_closed(self, s, name, user="u-prod"):
+        with self.assertRaises(fw.WorkflowPermissionError) as caught:
+            s.act(user, name, W.CONFIRM_PRODUCTION)
+        self.assertIn("the record of who requested its confirmation is missing", str(caught.exception))
+        self.assertEqual(s.row(name)["workflow_state"], W.AWAIT_PRODUCTION)
+
+    def test_no_version_at_all(self):
+        for route, act in ROUTES.items():
+            with self.subTest(route=route), Site() as s:
+                name = s.add(state=W.AWAIT_PRODUCTION, requested_by=False)
+                with self.assertRaises(fw.WorkflowPermissionError):
+                    act(s, "u-prod", name)
+                self.assertEqual(s.row(name)["workflow_state"], W.AWAIT_PRODUCTION)
+
+    def test_the_request_row_deleted(self):
+        with Site() as s:
+            name = requested(s)
+            s.record[:] = [r for r in s.record if r["docname"] != name]
+            self.assert_closed(s, name)
+
+    def test_moved_by_update_after_a_send_back_the_old_request_does_not_count(self):
+        with Site() as s:
+            name = requested(s, requester="u-planner")
+            s.act("u-prod", name, W.SEND_BACK)
+            s.store[name]["workflow_state"] = W.AWAIT_PRODUCTION  # an UPDATE: no row
+            self.assert_closed(s, name)
+
+    def test_an_unreadable_row(self):
+        with Site() as s:
+            name = requested(s, requester="u-planner")
+            s.put_version(name, "u-planner", [])
+            s.record[-1]["data"] = "{not json"
+            self.assert_closed(s, name)
+
+    def test_the_way_out_send_back_and_request_again(self):
+        with Site() as s:
+            name = s.add(state=W.AWAIT_PRODUCTION, requested_by=False)
+            self.assert_closed(s, name)
+            s.act("u-prod", name, W.SEND_BACK)
+            s.act("u-planner", name, W.REQUEST)
+            s.act("u-prod", name, W.CONFIRM_PRODUCTION)
+            self.assertEqual(s.row(name)["workflow_state"], W.CONFIRMED)
+
+    def test_enables_own_rows_are_no_request(self):
+        with Site() as s:
+            name = s.add(state=W.AWAIT_PRODUCTION, requested_by=False)
+            s.put_version(
+                name, "Administrator", [["workflow_state", "", W.DRAFT]], updater_reference=W.ENABLE_REFERENCE
+            )
+            s.store[name]["workflow_state"] = W.AWAIT_PRODUCTION
+            self.assert_closed(s, name)
+
+
+class TestTheMessages(unittest.TestCase):
+    def tr(self, text, *a, **k):
+        return f"[es]{text}" if k.get("lang") == "es" else text
+
+    def caught(self, s, user, name):
+        with mock.patch.object(W, "_", side_effect=self.tr), self.assertRaises(fw.WorkflowPermissionError) as e:
+            s.act(user, name, W.CONFIRM_PRODUCTION)
+        return str(e.exception)
+
+    def test_both_languages_by_role_never_by_name(self):
+        with Site() as s:
+            name = requested(s, owner="u-planner2", requester="u-all")
+            self.assertEqual(
+                self.caught(s, "u-all", name),
+                f"[es]{W.REQUESTER_TEXT}".format(name, "[es]Manufacturing Manager")
+                + " / "
+                + W.REQUESTER_TEXT.format(name, "Manufacturing Manager"),
+            )
+            other = s.add(owner="u-planner2")
+            edit(s, "u-all", other)
+            s.act("u-planner", other, W.REQUEST)
+            self.assertEqual(
+                self.caught(s, "u-all", other),
+                f"[es]{W.EDITOR_TEXT}".format(other, "[es]Reserve Stock", "[es]Manufacturing Manager")
+                + " / "
+                + W.EDITOR_TEXT.format(other, "Reserve Stock", "Manufacturing Manager"),
+            )
+            lost = s.add(state=W.AWAIT_PRODUCTION, requested_by=False)
+            text = self.caught(s, "u-prod", lost)
+            self.assertEqual(
+                text,
+                f"[es]{W.NO_RECORD_TEXT}".format(lost, "[es]Manufacturing Manager", "[es]Planeacion")
+                + " / "
+                + W.NO_RECORD_TEXT.format(lost, "Manufacturing Manager", "Planeacion"),
+            )
+            for msg in (text,):
+                for user in ("u-all", "u-prod", "u-planner", "u-planner2"):
+                    self.assertNotIn(user, msg)
+
+    def test_every_text_has_its_spanish_row(self):
+        path = os.path.join(os.path.dirname(HERE), "rnd_warehouse_management", "translations", "es.csv")
+        import csv
+
+        keys = {r[0]: r[1] for r in csv.reader(open(path, encoding="utf-8"))}
+        for text in (W.REQUESTER_TEXT, W.EDITOR_TEXT, W.NO_RECORD_TEXT):
+            self.assertIn(text, keys)
+            self.assertEqual(keys[text].count("{"), text.count("{"))
+
+
+if __name__ == "__main__":
+    unittest.main()

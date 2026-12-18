@@ -72,6 +72,11 @@ def seed_actions(site):
 def installed(site):
     """This head enabled, then its plans moved by its users (their states as in plans_now) and their rows."""
     W.enable()  # from off: every draft to Draft
+    # TASKS-541 item 3: that enable opened a Draft row per plan; the users' moves below replace that history with the
+    # rows seed_actions writes (Frappe completes a Draft row on Request), so they go
+    con = site.sqlite.con
+    con.execute("delete from `tabWorkflow Action Permitted Role`")
+    con.execute("delete from `tabWorkflow Action`")
     for name, _ds, state, _m, by in plans_now():
         site.sqlite.con.execute(
             "update `tabProduction Plan` set workflow_state = ?, amb_production_confirmed_by = ? where name = ?",
@@ -118,6 +123,16 @@ def enabled_site():
         site.commit()
         site.writes = []
     return site
+
+
+DRAFTS = [("PP-9999-001", W.DRAFT, [PL]), ("PP-9999-003", W.DRAFT, [PL]), ("PP-9999-004", W.DRAFT, [PL])]
+
+
+def draft_rows_only(rows):
+    """The Open rows by plan; each plan named once (no duplicate) and the rows' names left out."""
+    out = sorted(rows.values())
+    assert len({r[0] for r in out}) == len(out), rows
+    return out
 
 
 @unittest.skipUnless(os.path.exists(PP_JSON), "the bench's ERPNext source is not here")
@@ -189,9 +204,12 @@ class TestDisableAndReEnable(unittest.TestCase):
             self.assertEqual([r for r in site.actions()[0] if r[1] != W.DOCTYPE], other_before)
             self.assertEqual(site.actions()[1], roles_before)  # no permitted role touched by closing
             W.enable()  # the switch was off: the waiting drafts go back to Draft (map_existing_plans)
-            self.assertEqual(open_rows(site), {})  # no orphan: nothing Open names a plan's old state
+            # no orphan: nothing Open names a plan's old state; each draft has its one Open Draft row (TASKS-541 item 3)
+            self.assertEqual(draft_rows_only(open_rows(site)), DRAFTS)
             for name in ("PP-9999-001", "PP-9999-003"):
                 self.assertEqual(plan_state(site, name), W.DRAFT)
+            W.enable()  # a second enable: no duplicate
+            self.assertEqual(draft_rows_only(open_rows(site)), DRAFTS)
 
     def test_disable_with_this_workflow_off_closes_nothing(self):
         site = enabled_site()
@@ -207,7 +225,7 @@ class TestDisableAndReEnable(unittest.TestCase):
             site.rec.records[("Workflow", W.WORKFLOW)]["is_active"] = 0  # switched off by the box
             perm_rows.revoke(W.RIGHTS_KEY, say=lambda t: None)
             W.enable()  # drafts back to Draft: their Open rows of the old states are orphans, closed
-            self.assertEqual(open_rows(site), {})
+            self.assertEqual(draft_rows_only(open_rows(site)), DRAFTS)  # and each draft gets its Draft row
 
 
 @unittest.skipUnless(os.path.exists(PP_JSON), "the bench's ERPNext source is not here")

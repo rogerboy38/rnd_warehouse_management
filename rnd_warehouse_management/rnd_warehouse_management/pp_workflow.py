@@ -56,6 +56,8 @@ first visit (`keep_actions_current`), and `enable` gives every waiting draft wit
 no mail.
 """
 
+import json
+
 import frappe
 from frappe import _
 from frappe.model.workflow import WorkflowPermissionError
@@ -146,7 +148,11 @@ WATCHED_FIELDS = {
     # get_production_items: "Material Request" keys by the MR row and ASSIGNS planned_qty, so Sales Order rows collapse)
     "get_items_from": "Get Items From",
 }
-WAITING = (AWAIT_PRODUCTION, CONFIRMED)
+# Awaiting Quality is no state of the workflow (ruling 81), but a plan stays in it from the moment the new files are
+# deployed over a site an earlier version enabled until `enable` runs again and moves it: while it is there, an edit
+# resets it and a transition with a watched edit is refused, as in the other waiting states (TASKS-541 item 2). On a
+# one-step site no plan reaches it, so nothing changes there.
+WAITING = (AWAIT_PRODUCTION, AWAIT_QUALITY, CONFIRMED)
 TRACK_FILTERS = {"doc_type": DOCTYPE, "doctype_or_field": "DocType", "property": "track_changes"}
 
 
@@ -484,7 +490,7 @@ def acting_roles(state):
     return sorted({t[3] for t in TRANSITIONS if t[0] == state})
 
 
-def tidy_workflow_actions(close_all=False):
+def tidy_workflow_actions(close_all=False, quiet=False):
     """Every Open Workflow Action of a Production Plan made to name only roles that can act on it.
 
     * a row whose state is not the plan's state any more (a send-back left by an earlier version, Awaiting Quality
@@ -530,10 +536,17 @@ def tidy_workflow_actions(close_all=False):
         for child in stale:
             frappe.qb.from_(role_row).delete().where(role_row.name == child.name).run()
             out["removed"].append((row.name, child.role))
-    say(
-        f"Workflow Action: {len(out['closed'])} Open row(s) closed, {len(out['removed'])} role(s) no longer acting removed"
-    )
+    if not quiet:
+        say(tidy_line(out))
     return out
+
+
+def tidy_line(out):
+    """The printed line of the Workflow Action rows: closed, roles removed, and (enable) opened."""
+    line = f"Workflow Action: {len(out['closed'])} Open row(s) closed, {len(out['removed'])} role(s) no longer acting removed"
+    if "opened" in out:
+        line += f", {len(out['opened'])} Open row(s) opened"
+    return line
 
 
 PROMOTE_WHERE = "where `docstatus` = 0 and `workflow_state` = %(state)s"
@@ -544,7 +557,7 @@ def promote_awaiting_quality():
     Confirmed. A plain UPDATE: no save, no hook, `modified` and the confirmer untouched; its move is recorded by a
     Version row of its own (`record_move`). Its Open row of
     Awaiting Quality is closed by `tidy_workflow_actions`; `enable` then gives it the Open row of Confirmed Frappe
-    would have made (`open_missing_actions_of_waiting_plans`). Returns the plans moved."""
+    would have made (`open_missing_actions_of_draft_plans`). Returns the plans moved."""
     if not frappe.db.has_column(DOCTYPE, STATE_FIELD):
         return []
     names = [
@@ -604,8 +617,9 @@ def enable():
         doc.save(ignore_permissions=True)
     promoted = promote_awaiting_quality()  # before the mapping, which would send them to Draft (no such state now)
     mapped = map_existing_plans(reset_drafts=not was_on)
-    actions = tidy_workflow_actions()
-    actions["opened"] = open_missing_actions_of_waiting_plans()  # SF2: after the tidy, the promoted plans included
+    actions = tidy_workflow_actions(quiet=True)
+    actions["opened"] = open_missing_actions_of_draft_plans()  # SF2: after the tidy, the promoted plans included
+    say(tidy_line(actions))  # TASKS-541 item 5: the rows it opened counted too
     after = plan_states()
     say(f"plans before enable (docstatus, state, plans): {before}")
     say(f"plans after enable (docstatus, state, plans): {after}")
@@ -764,6 +778,114 @@ def before_validate(doc, method=None):
         return
     if new == CONFIRMED and user == owner:
         _refuse(_("You created Production Plan {0}: its confirmation must come from another user.").format(doc.name))
+    if new == CONFIRMED:
+        refuse_own_confirmation(doc, stored, user)
+
+
+# Ruling 84 (TASKS-541 item 1): the confirmation comes from a user other than the one who requested it and the one
+# who made the latest change to what it covers. Both are read from the plan's Version rows (Track Changes is on while
+# the switch is: `enable`), at the time of the confirmation, by every route (the confirming save's own row is written
+# after this check). The message names who acts instead by role, never by name.
+REQUESTER_TEXT = (
+    "Production Plan {0}: you requested its confirmation, so another user with the role {1} must confirm it."
+)
+EDITOR_TEXT = (
+    "Production Plan {0}: you made the latest change to {1}, so another user with the role {2} must confirm it."
+)
+NO_RECORD_TEXT = (
+    "Production Plan {0} cannot be confirmed: the record of who requested its confirmation is missing. A user with "
+    "the role {1} must send it back, and a user with the role {2} must request the confirmation again."
+)
+
+
+def plan_record(name):
+    """The plan's Version rows, newest first, each (owner, data); None when a row cannot be read."""
+    out = []
+    for row in frappe.get_all(
+        "Version",
+        filters={"ref_doctype": DOCTYPE, "docname": name},
+        fields=["name", "owner", "creation", "data"],
+        order_by="creation desc, name desc",
+    ):
+        try:
+            data = json.loads(row.get("data") or "")
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        out.append((row.get("owner"), data))
+    return out
+
+
+def state_move(data):
+    """(old, new) of workflow_state in a Version's data, else None."""
+    for c in data.get("changed") or []:
+        if c and c[0] == STATE_FIELD and len(c) > 2:
+            return (c[1] or "", c[2] or "")
+    return None
+
+
+def touches_watched(data):
+    """The watched fieldnames a Version's data changes (the same reading as `watched_changes`)."""
+    hit = {c[0] for c in data.get("changed") or [] if c and c[0] in WATCHED_FIELDS}
+    for key in ("added", "removed", "row_changed"):
+        hit |= {c[0] for c in data.get(key) or [] if c and c[0] in WATCHED_TABLES}
+    return [f for f in (*WATCHED_FIELDS, *WATCHED_TABLES) if f in hit]
+
+
+def latest_requester(record, stored):
+    """The owner of the Version that moved the plan into Awaiting Production in this round, else None (missing).
+    The newest row moving workflow_state must move it INTO the stored state (else the plan was moved without a
+    record); rows into Awaiting Quality (the two-step record's Production step) are passed over; the next one must
+    be the move into Awaiting Production. A send-back or a reset (into Draft) ends the round: a new request counts."""
+    moves = [(owner, move) for owner, data in record if (move := state_move(data))]
+    if not moves or moves[0][1][1] != (stored or ""):
+        return None
+    for owner, (_old, new) in moves:
+        if new == AWAIT_QUALITY:
+            continue
+        return owner if new == AWAIT_PRODUCTION else None
+    return None
+
+
+def latest_editor(record):
+    """(owner, watched fieldnames) of the newest Version changing a watched field or table, else (None, [])."""
+    for owner, data in record:
+        changed = touches_watched(data)
+        if changed:
+            return owner, changed
+    return None, []
+
+
+def refuse_own_confirmation(doc, stored, user):
+    """Ruling 84. A missing record (requested before Track Changes, moved by UPDATE, a deleted Version) fails closed:
+    the plan is sent back and requested again, which writes the row. No editor row: no watched change was recorded
+    after the plan's insert (an insert writes no Version), and its author is the creator, refused above."""
+    record = plan_record(doc.name)
+    requester = latest_requester(record, stored) if record is not None else None
+    production = _(PRODUCTION, lang="es"), PRODUCTION
+    if not requester:
+        planner = _(PLANNER, lang="es"), PLANNER
+        _refuse(
+            _(NO_RECORD_TEXT, lang="es").format(doc.name, production[0], planner[0])
+            + " / "
+            + NO_RECORD_TEXT.format(doc.name, production[1], planner[1])
+        )
+    if requester == user:
+        _refuse(
+            _(REQUESTER_TEXT, lang="es").format(doc.name, production[0])
+            + " / "
+            + REQUESTER_TEXT.format(doc.name, production[1])
+        )
+    editor, changed = latest_editor(record)
+    if editor == user:
+        english = ", ".join(WATCHED_TABLES.get(f) or WATCHED_FIELDS[f] for f in changed)
+        spanish = ", ".join(_(WATCHED_TABLES.get(f) or WATCHED_FIELDS[f], lang="es") for f in changed)
+        _refuse(
+            _(EDITOR_TEXT, lang="es").format(doc.name, spanish, production[0])
+            + " / "
+            + EDITOR_TEXT.format(doc.name, english, production[1])
+        )
 
 
 def watched_changes(before, doc):
@@ -829,13 +951,15 @@ def open_missing_action(doc):
     return state
 
 
-def open_missing_actions_of_waiting_plans():
-    """`enable`: every draft plan Awaiting Production or Confirmed (the ones moved from Awaiting Quality included)
-    with no Open row of its state gets the one Frappe would make (`open_missing_action`). Returns the plans."""
+def open_missing_actions_of_draft_plans():
+    """`enable`: every draft plan in Draft, Awaiting Production or Confirmed (the ones moved from Awaiting Quality and
+    the ones reset to Draft included) with no Open row of its state gets the one Frappe would make
+    (`open_missing_action`; Draft: Request Confirmation, for Planeacion; TASKS-541 item 3). No mail; a second enable
+    finds the rows and opens none. Returns the plans."""
     rows = frappe.db.sql(
         "select name, workflow_state from `tabProduction Plan` where docstatus = 0 and workflow_state in %(states)s"
         " order by name",
-        {"states": WAITING},
+        {"states": DRAFT_STATES},
     )
     made = []
     for name, state in rows:

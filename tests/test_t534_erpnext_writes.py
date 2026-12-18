@@ -361,7 +361,9 @@ class TestASaveInAWaitingStateWithERPNextsValidate(unittest.TestCase):
     def test_a_save_with_nothing_changed_does_not_reset(self):
         """ERPNext's validate runs on every draft save (pending qty, total, status, temporary names): on rows it has
         already normalised it changes nothing, so no reset."""
-        for state in W.WAITING:
+        # the one-step record's waiting states (Awaiting Quality is no state of it: Frappe refuses any save there;
+        # the two-step record of the deploy-before-enable window: test_t541_window)
+        for state in (W.AWAIT_PRODUCTION, W.CONFIRMED):
             with self.subTest(state=state), ErpSite() as s:
                 name = s.to_confirmed()
                 s.row(name)["workflow_state"] = state

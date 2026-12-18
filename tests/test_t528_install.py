@@ -199,7 +199,9 @@ class RecordSite:
             mock.patch("frappe.cache_manager.clear_defaults_cache", lambda user=None: None),
             mock.patch.object(W, "say", lambda text: None),
             # Workflow Action rows need frappe.qb on a database: tested on test_t537_workflow_actions' SQLite site
-            mock.patch.object(W, "tidy_workflow_actions", lambda close_all=False: {}),
+            mock.patch.object(
+                W, "tidy_workflow_actions", lambda close_all=False, quiet=False: {"closed": [], "removed": []}
+            ),
         ]
 
     def __enter__(self):

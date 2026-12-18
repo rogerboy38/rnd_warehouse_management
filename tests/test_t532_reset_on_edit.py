@@ -104,7 +104,7 @@ ROUTES = {
 
 class TestAnEditCostsTheConfirmation(unittest.TestCase):
     def test_every_route_in_every_waiting_state_sends_the_plan_back_to_draft(self):
-        self.assertEqual(W.WAITING, (W.AWAIT_PRODUCTION, W.CONFIRMED))
+        self.assertEqual(W.WAITING, (W.AWAIT_PRODUCTION, W.AWAIT_QUALITY, W.CONFIRMED))  # TASKS-541 item 2
         for state in ("Awaiting Production", "Confirmed"):  # spelled out, not read from W
             for label, route in ROUTES.items():
                 with self.subTest(state=state, route=label), Site() as s:

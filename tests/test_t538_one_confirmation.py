@@ -153,6 +153,8 @@ class TestEnableOverTheTwoStepVersion(unittest.TestCase):
                         "WA-04": ("PP-9999-003", W.CONFIRMED, [MM, PL]),
                         # SF2: the promoted plan's row, as Frappe's create_workflow_actions_for_roles builds it
                         "WA-NEW-09": ("PP-9999-002", W.CONFIRMED, [MM, PL]),
+                        # TASKS-541 item 3: the draft whose Draft row was Completed before its send-back
+                        "WA-NEW-10": ("PP-9999-004", W.DRAFT, [PL]),
                     },
                 )
                 # no Open row names a role that cannot act, or a state its plan is not in
@@ -161,7 +163,9 @@ class TestEnableOverTheTwoStepVersion(unittest.TestCase):
                     self.assertTrue(roles and set(roles) <= set(W.acting_roles(state)), name)
                 rows_before, roles_before = before[2]
                 rows_after, roles_after = site.actions()
-                self.assertEqual([r[0] for r in rows_after[len(rows_before) :]], ["WA-NEW-09"])  # one row added, last
+                self.assertEqual(
+                    [r[0] for r in rows_after[len(rows_before) :]], ["WA-NEW-09", "WA-NEW-10"]
+                )  # added, last
                 changed = {
                     b[0]: (b, a) for b, a in zip(rows_before, rows_after[: len(rows_before)], strict=True) if a != b
                 }
@@ -175,9 +179,9 @@ class TestEnableOverTheTwoStepVersion(unittest.TestCase):
                 self.assertEqual(sorted((r[1], r[4]) for r in gone), [("WA-02", quality), ("WA-04", quality)])
                 self.assertEqual(
                     sorted((r[1], r[4]) for r in set(roles_after) - set(roles_before)),
-                    [("WA-NEW-09", MM), ("WA-NEW-09", PL)],
+                    [("WA-NEW-09", MM), ("WA-NEW-09", PL), ("WA-NEW-10", PL)],
                 )
-                self.assertEqual(out["workflow_actions"]["opened"], ["PP-9999-002"])
+                self.assertEqual(out["workflow_actions"]["opened"], ["PP-9999-002", "PP-9999-004"])
                 self.assertEqual(sorted(out["workflow_actions"]["closed"]), ["WA-03", "WA-05"])
                 self.assertEqual(sorted(out["workflow_actions"]["removed"]), [("WA-02", quality), ("WA-04", quality)])
                 # the other DocType's row is not this module's
@@ -191,7 +195,8 @@ class TestEnableOverTheTwoStepVersion(unittest.TestCase):
                 for role in QUALITY_ROLES:
                     self.assertEqual(set(visible_to(site, [role])) - {"WA-08"}, set())  # no plan's row
                 self.assertEqual(set(visible_to(site, [MM])), {"WA-02", "WA-04", "WA-NEW-09"})
-                self.assertEqual(set(visible_to(site, [PL])), {"WA-04", "WA-NEW-09"})  # the promoted plan, to submit
+                # the promoted plan, to submit; the draft, to request (TASKS-541 item 3)
+                self.assertEqual(set(visible_to(site, [PL])), {"WA-04", "WA-NEW-09", "WA-NEW-10"})
 
     def test_one_version_row_per_move_and_no_save(self):
         """TASKS-541 item 4: each plan the UPDATEs moved gets one Version row, the shape save_version writes, marked by
@@ -261,12 +266,16 @@ class TestEnableOverTheTwoStepVersion(unittest.TestCase):
                 for name in ("PP-9999-001", "PP-9999-002", "PP-9999-003", "PP-9999-004"):
                     self.assertEqual(plan_state(site, name), W.DRAFT)
                 self.assertEqual(out["moved_from_awaiting_quality"], ["PP-9999-002"])
-                self.assertEqual(open_rows(site), {})
+                # nothing of the old states left Open; each draft its one Draft row (TASKS-541 item 3)
+                self.assertEqual(
+                    sorted(open_rows(site).values()),
+                    [(f"PP-9999-00{i}", W.DRAFT, [PL]) for i in (1, 2, 3, 4)],
+                )
 
 
 class TestWhatAMovedPlanShowsAfterwards(unittest.TestCase):
-    """The plan `enable` moved: Confirmed, its Production confirmer kept, no Version for the move (its last Version,
-    from the earlier version, says Awaiting Production -> Awaiting Quality). With this head's real workflow, the
+    """The plan `enable` moved: Confirmed, its Production confirmer kept, the move recorded by enable's own Version row
+    (TASKS-541 item 4; the one before it, from the earlier version, says Awaiting Production -> Awaiting Quality). With this head's real workflow, the
     Planner submits it, Production may send it back, a Quality role can do nothing; the next Version reads
     Confirmed -> Submitted."""
 
