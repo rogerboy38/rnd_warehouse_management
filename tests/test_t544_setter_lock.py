@@ -20,6 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import frappe  # noqa: E402
+from frappe.utils import cint  # noqa: E402
 import test_t534_ghost_rights as G  # noqa: E402
 from test_t528_install import TRACK, WO_WORKFLOW, RecordSite  # noqa: E402
 
@@ -294,6 +295,120 @@ class TestDisableLeavesAnAdministratorsSetter(unittest.TestCase):
                 (st["track_changes_setter_of_this_module"], st["track_changes_setter_recorded_but_an_administrators"]),
                 (None, SETTER),
             )
+
+
+def admin_setter():
+    """A setter made by an administrator in Customize Form: value 1, is_system_generated 0."""
+    return dict(TRACK, doctype="Property Setter", name=SETTER, value="1", property_type="Check", is_system_generated=0)
+
+
+def case(site):
+    st = {}
+    quiet(lambda: st.update(W.status()))
+    return st["track_changes_setter_case"]
+
+
+class TestTheOwnersRulingLeaveItLockIt(unittest.TestCase):
+    """The owner's ruling in the TASKS-544 session, "Leave it, lock it" (option a): enable keeps an administrator's
+    own setter and does not record it; the lock protects it while on; disable never deletes it; while on, Customize
+    Form's Reset to defaults on Production Plan is refused as a whole with the "run disable first" message."""
+
+    def test_enable_keeps_it_and_does_not_record_it(self):
+        own = admin_setter()
+        with RecordSite([WO_WORKFLOW, own]) as site, mock.patch.object(W.perm_rows, "grant"):
+            quiet(W.enable)
+            self.assertEqual(site.find("Property Setter", TRACK), own)
+            self.assertNotIn(W.TRACK_KEY, site.defaults)
+            self.assertEqual([w for w in site.writes if w[1] == "Property Setter"], [])
+            self.assertTrue(case(site).startswith("the site's own, not this module's (not recorded, value 1,"))
+
+    def test_the_lock_protects_it_while_on(self):
+        with mock.patch.object(W, "is_on", return_value=True), mock.patch.object(frappe, "throw", throw):
+            for call, doc in (
+                (W.property_setter_on_trash, Setter(admin_setter())),
+                (W.property_setter_before_validate, saved({"value": "0"}, before=Setter(admin_setter()))),
+                (W.property_setter_before_validate, saved({"is_system_generated": 1}, before=Setter(admin_setter()))),
+            ):
+                with self.subTest(call=call.__name__), mock.patch.object(W, "_", side_effect=tr):
+                    with self.assertRaises(frappe.PermissionError) as e:
+                        call(doc)
+                    self.assertIn("A user with the role System Manager must run disable first.", str(e.exception))
+
+    def test_disable_never_deletes_it(self):
+        for recorded in (False, True):
+            own = admin_setter()
+            with (
+                self.subTest(recorded=recorded),
+                RecordSite([WO_WORKFLOW, own]) as site,
+                mock.patch.object(W.perm_rows, "grant"),
+                mock.patch.object(W.perm_rows, "revoke"),
+            ):
+                quiet(W.enable)
+                if recorded:  # an earlier enable's record of the name Customize Form re-made since
+                    site.defaults[W.TRACK_KEY] = SETTER
+                quiet(W.disable)
+                self.assertEqual(site.find("Property Setter", TRACK), own)
+                self.assertNotIn(W.TRACK_KEY, site.defaults)
+                self.assertNotIn(("delete", "Property Setter", SETTER), site.writes)
+
+    def reset(self, flag):
+        """Frappe 16.17.5's own reset_customization (customize_form.py:687) on records holding the setter and the two
+        workflow Custom Fields, its delete_doc running the doc event on_trash as Frappe's does (delete_doc.py:160-165)."""
+        from frappe.custom.doctype.customize_form import customize_form as cf
+
+        records = {
+            ("Property Setter", SETTER): dict(admin_setter(), is_system_generated=flag),
+            ("Custom Field", "Production Plan-workflow_state"): {"dt": W.DOCTYPE, "is_system_generated": 0},
+        }
+        deleted = []
+
+        def get_all(dt, filters=None, pluck=None, **k):
+            want = {key: v for key, v in filters.items() if not isinstance(v, list)}
+            return [
+                n
+                for (d, n), r in records.items()
+                if d == dt
+                and all((cint(r.get(a)) if a == "is_system_generated" else r.get(a)) == b for a, b in want.items())
+            ]
+
+        def delete_doc(dt, name, **k):
+            if dt == "Property Setter":
+                W.property_setter_on_trash(Setter(records[(dt, name)]))
+            deleted.append((dt, name))
+
+        with (
+            mock.patch.object(W, "is_on", return_value=True),
+            mock.patch.object(frappe, "throw", throw),
+            mock.patch.object(W, "_", side_effect=tr),
+            mock.patch.object(cf.frappe, "get_all", side_effect=get_all),
+            mock.patch.object(cf.frappe, "delete_doc", side_effect=delete_doc),
+            mock.patch.object(cf.frappe, "clear_cache", lambda **k: None),
+        ):
+            try:
+                cf.reset_customization(W.DOCTYPE)
+            except frappe.PermissionError as e:
+                return deleted, str(e)
+        return deleted, None
+
+    def test_reset_to_defaults_is_refused_as_a_whole_over_an_administrators_setter(self):
+        deleted, said = self.reset(0)
+        self.assertIn("A user with the role System Manager must run disable first.", said)
+        self.assertEqual(deleted, [])  # the Custom Fields after it never reached; the request rolls back
+
+    def test_over_this_modules_setter_reset_leaves_it(self):
+        deleted, said = self.reset(1)
+        self.assertIsNone(said)
+        self.assertEqual(deleted, [("Custom Field", "Production Plan-workflow_state")])  # item 5 flags those
+
+    def test_status_names_each_setter_case(self):
+        with RecordSite([WO_WORKFLOW]) as site, mock.patch.object(W.perm_rows, "grant"):
+            self.assertTrue(case(site).startswith("none:"))
+            quiet(W.enable)
+            self.assertTrue(case(site).startswith("this module's own (recorded, system generated)"))
+            site.find("Property Setter", TRACK)["is_system_generated"] = 0
+            self.assertTrue(case(site).startswith("the site's own, not this module's (recorded earlier, then re-made"))
+            del site.records[("Property Setter", SETTER)]
+            self.assertTrue(case(site).startswith("recorded but missing"))
 
 
 @unittest.skipUnless(os.path.exists(G.PP_JSON), "the bench's ERPNext source is not here")

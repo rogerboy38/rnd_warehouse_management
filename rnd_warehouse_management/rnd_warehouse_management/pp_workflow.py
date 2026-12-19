@@ -526,6 +526,27 @@ def track_changes_blocked():
     return (recorded, RECORDED_DELETED) if recorded else None
 
 
+def track_changes_setter_case():
+    """Which setter case `status` sees (the owner's ruling in the TASKS-544 session, "Leave it, lock it": an
+    administrator's own setter is kept by `enable`, not recorded, locked while on, never deleted by `disable`)."""
+    setter = frappe.db.get_value(
+        "Property Setter", TRACK_FILTERS, ["name", "value", "is_system_generated"], as_dict=True
+    )
+    mine, missing, theirs = track_changes_setter_status()
+    if mine:
+        return "this module's own (recorded, system generated): disable deletes it"
+    if missing:
+        return "recorded but missing: none now; enable makes one again if Track Changes is on, else refuses"
+    if not setter:
+        return "none: the confirmation is refused while the workflow is on; enable makes this module's own"
+    who = "recorded earlier, then re-made in Customize Form" if theirs else "not recorded"
+    return (
+        f"the site's own, not this module's ({who}, value {setter.value},"
+        f" is_system_generated {cint(setter.is_system_generated)}):"
+        " kept by enable, locked while the workflow is on, never deleted by disable"
+    )
+
+
 def track_changes_setter_status():
     """(this module's setter, recorded but missing, recorded but now an administrator's own): read from the stored
     records, never naming a setter that is gone, nor one Customize Form re-made (is_system_generated 0) as this
@@ -921,6 +942,7 @@ def status():
         "track_changes_setter_of_this_module": track_changes_setter_status()[0],
         "track_changes_setter_recorded_but_missing": track_changes_setter_status()[1],
         "track_changes_setter_recorded_but_an_administrators": track_changes_setter_status()[2],
+        "track_changes_setter_case": track_changes_setter_case(),
         "plans": [],
         "rights_from": "Custom DocPerm"
         if frappe.db.exists("Custom DocPerm", {"parent": DOCTYPE})
@@ -1060,9 +1082,9 @@ NO_RECORD_TEXT = (
 # read from the setter row itself, not from the cached meta.
 NO_SETTER_TEXT = (
     "Production Plan {0} cannot be confirmed: Track Changes on Production Plan is not held on by its own setting "
-    "(a Property Setter with value 1), so a change of it would not be seen. A user with the role {1} must run enable again, which "
-    "restores it; then a user with the role {2} sends it back and a user with the role {3} requests the confirmation "
-    "again."
+    "(a Property Setter with value 1), so a change of it would not be seen. A user with the role {1} must run enable "
+    "again, which restores it; then a user with the role {2} sends it back and a user with the role {3} requests the "
+    "confirmation again."
 )
 SETTER_NEWER_TEXT = (
     "Production Plan {0} cannot be confirmed: Track Changes on Production Plan was changed after its confirmation "
