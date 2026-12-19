@@ -361,7 +361,11 @@ class Site:
 
         def get_value(doctype, filters=None, fieldname="name", *a, **k):
             if doctype == "Property Setter" and filters == W.TRACK_FILTERS:
-                return frappe._dict(self.track_setter) if self.track_setter else None
+                if not self.track_setter:
+                    return None
+                setter = frappe._dict(name="Production Plan-main-track_changes", value="1")
+                setter.update(self.track_setter)
+                return setter.get(fieldname) if isinstance(fieldname, str) else setter
             return fallback(doctype, filters, fieldname, *a, **k)
 
         db.get_value = mock.MagicMock(side_effect=get_value)

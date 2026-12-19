@@ -1055,10 +1055,12 @@ NO_RECORD_TEXT = (
 
 
 # TASKS-544 item 2 (VM3 must-not 2b): no setter, no confirmation. With the DocType's own value 1 and no setter there is
-# no change time for the setter-time check to read, so a Track Changes off-and-on in between could not be seen.
+# no change time for the setter-time check to read, so a Track Changes off-and-on in between could not be seen. A
+# setter saying 0 (Customize Form's untick when the DocType's own value is 1; its re-tick deletes it) counts the same,
+# read from the setter row itself, not from the cached meta.
 NO_SETTER_TEXT = (
-    "Production Plan {0} cannot be confirmed: Track Changes on Production Plan is not held by its own setting "
-    "(Property Setter), so a change of it would not be seen. A user with the role {1} must run enable again, which "
+    "Production Plan {0} cannot be confirmed: Track Changes on Production Plan is not held on by its own setting "
+    "(a Property Setter with value 1), so a change of it would not be seen. A user with the role {1} must run enable again, which "
     "restores it; then a user with the role {2} sends it back and a user with the role {3} requests the confirmation "
     "again."
 )
@@ -1191,7 +1193,7 @@ def refuse_own_confirmation(doc, stored, user):
             + " / "
             + TRACK_OFF_TEXT.format(doc.name, systems[1], production[1], planner[1])
         )
-    if not frappe.db.get_value("Property Setter", TRACK_FILTERS, "name"):
+    if cint(frappe.db.get_value("Property Setter", TRACK_FILTERS, "value")) != 1:
         systems, planner = (_(SYSTEMS, lang="es"), SYSTEMS), (_(PLANNER, lang="es"), PLANNER)
         _refuse(
             _(NO_SETTER_TEXT, lang="es").format(doc.name, systems[0], production[0], planner[0])

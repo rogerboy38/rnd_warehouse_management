@@ -43,6 +43,25 @@ class TestNoSetterNoConfirmation(unittest.TestCase):
             )
             self.assertEqual(s.row(name)["workflow_state"], W.AWAIT_PRODUCTION)
 
+    def test_a_setter_saying_0_counts_the_same(self):
+        """VM3 must-not 2(b): with the DocType's own value 1, Customize Form's untick writes a setter "0" (its re-tick
+        deletes it). Read from the setter row, not from the cached meta that may still say on."""
+        for value in ("0", 0, "", None):
+            with self.subTest(value=value), Site() as s:
+                name = requested(s, owner="u-planner2", requester="u-planner")
+                s.track_setter = dict(creation=0, modified=0, value=value)  # the meta still says on
+                with self.assertRaises(fw.WorkflowPermissionError) as e:
+                    s.act("u-prod", name, W.CONFIRM_PRODUCTION)
+                self.assertIn("not held on by its own setting", str(e.exception))
+                self.assertEqual(s.row(name)["workflow_state"], W.AWAIT_PRODUCTION)
+
+    def test_a_setter_saying_1_passes(self):
+        with Site() as s:
+            name = requested(s, owner="u-planner2", requester="u-planner")
+            s.track_setter = dict(creation=0, modified=0, value=1)
+            s.act("u-prod", name, W.CONFIRM_PRODUCTION)
+            self.assertEqual(s.row(name)["workflow_state"], W.CONFIRMED)
+
     def test_the_way_out_enable_restores_the_setter_then_a_new_request(self):
         with Site() as s:
             name = requested(s, owner="u-planner2", requester="u-planner")
