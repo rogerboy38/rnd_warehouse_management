@@ -205,10 +205,11 @@ class TestAMissingRecordFailsClosed(unittest.TestCase):
             s.store[name]["workflow_state"] = W.AWAIT_PRODUCTION  # an UPDATE: no row
             self.assert_closed(s, name)
 
-    def test_an_unreadable_row(self):
+    def test_an_unreadable_request_row(self):
+        """TASKS-544 item 1: the request row itself cannot be read: no request found, so the record is missing (the
+        way out writes a readable request); before TASKS-544 any unreadable row made the whole record missing."""
         with Site() as s:
             name = requested(s, requester="u-planner")
-            s.put_version(name, "u-planner", [])
             s.record[-1]["data"] = "{not json"
             self.assert_closed(s, name)
 

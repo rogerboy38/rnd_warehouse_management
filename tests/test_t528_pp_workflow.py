@@ -363,6 +363,14 @@ class Site:
             return fallback(doctype, filters, fieldname, *a, **k)
 
         db.get_value = mock.MagicMock(side_effect=get_value)
+        fallback_exists = db.exists
+
+        def exists(doctype, name=None, *a, **k):  # TASKS-544 item 1: a Version row's owner, a User of the site
+            if doctype == "User" and isinstance(name, str):
+                return name if name in USERS else None
+            return fallback_exists(doctype, name, *a, **k)
+
+        db.exists = mock.MagicMock(side_effect=exists)
         return db
 
     def clock(self):

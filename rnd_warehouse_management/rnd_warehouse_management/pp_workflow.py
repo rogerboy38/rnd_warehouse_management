@@ -874,8 +874,22 @@ def setter_changed_since(requested_at):
     return changed_at >= requested_at
 
 
+# TASKS-544 item 1: a Version row whose data cannot be read (not JSON, JSON that is not an object, NULL) no longer makes
+# the whole record "missing" (which nothing could clear): it counts as a watched edit by its `owner`, and reading
+# goes on. Its owner then cannot confirm (the latest-editor rule). An owner that is empty or names no User row cannot be
+# matched to anybody: the row fails closed for that plan only while it is newer than the round's request; a newer
+# request (send back, request again) restores the way out. Never for every confirmer forever.
+UNREADABLE = "a record that cannot be read"
+UNREADABLE_TEXT = (
+    "Production Plan {0} cannot be confirmed: a record of a change made after its confirmation was requested cannot "
+    "be read and names no existing user. A user with the role {1} must send it back, and a user with the role {2} "
+    "must request the confirmation again."
+)
+
+
 def plan_record(name):
-    """The plan's Version rows, newest first, each (owner, data, creation); None when a row cannot be read."""
+    """The plan's Version rows, newest first, each (owner, data, creation); data None for a row that cannot be read
+    (TASKS-544 item 1)."""
     out = []
     for row in frappe.get_all(
         "Version",
@@ -885,16 +899,23 @@ def plan_record(name):
     ):
         try:
             data = json.loads(row.get("data") or "")
-        except ValueError:
-            return None
+        except (TypeError, ValueError):
+            data = None
         if not isinstance(data, dict):
-            return None
+            data = None
         out.append((row.get("owner"), data, row.get("creation")))
     return out
 
 
+def real_user(name):
+    """A row's owner that names an existing User."""
+    return bool(name) and bool(frappe.db.exists("User", name))
+
+
 def state_move(data):
-    """(old, new) of workflow_state in a Version's data, else None."""
+    """(old, new) of workflow_state in a Version's data, else None (also for a row that cannot be read)."""
+    if data is None:
+        return None
     for c in data.get("changed") or []:
         if c and c[0] == STATE_FIELD and len(c) > 2:
             return (c[1] or "", c[2] or "")
@@ -902,7 +923,10 @@ def state_move(data):
 
 
 def touches_watched(data):
-    """The watched fieldnames a Version's data changes (the same reading as `watched_changes`)."""
+    """The watched fieldnames a Version's data changes (the same reading as `watched_changes`); a row that cannot be
+    read counts as a watched change (UNREADABLE)."""
+    if data is None:
+        return [UNREADABLE]
     hit = {c[0] for c in data.get("changed") or [] if c and c[0] in WATCHED_FIELDS}
     for key in ("added", "removed", "row_changed"):
         hit |= {c[0] for c in data.get(key) or [] if c and c[0] in WATCHED_TABLES}
@@ -931,12 +955,13 @@ def latest_request(record, stored):
 
 
 def latest_editor(record):
-    """(owner, watched fieldnames) of the newest Version changing a watched field or table, else (None, [])."""
-    for owner, data, _at in record:
+    """(owner, watched fieldnames, creation) of the newest Version changing a watched field or table (a row that cannot
+    be read included), else (None, [], None)."""
+    for owner, data, at in record:
         changed = touches_watched(data)
         if changed:
-            return owner, changed
-    return None, []
+            return owner, changed, at
+    return None, [], None
 
 
 def refuse_own_confirmation(doc, stored, user):
@@ -961,7 +986,7 @@ def refuse_own_confirmation(doc, stored, user):
             + TRACK_OFF_TEXT.format(doc.name, systems[1], production[1], planner[1])
         )
     record = plan_record(doc.name)
-    requester, requested_at = latest_request(record, stored) if record is not None else (None, None)
+    requester, requested_at = latest_request(record, stored)
     if requester and setter_changed_since(requested_at):
         planner = _(PLANNER, lang="es"), PLANNER
         _refuse(
@@ -982,10 +1007,17 @@ def refuse_own_confirmation(doc, stored, user):
             + " / "
             + REQUESTER_TEXT.format(doc.name, production[1])
         )
-    editor, changed = latest_editor(record)
+    editor, changed, edited_at = latest_editor(record)
+    if changed == [UNREADABLE] and not real_user(editor) and edited_at is not None and edited_at >= requested_at:
+        planner = _(PLANNER, lang="es"), PLANNER
+        _refuse(
+            _(UNREADABLE_TEXT, lang="es").format(doc.name, production[0], planner[0])
+            + " / "
+            + UNREADABLE_TEXT.format(doc.name, production[1], planner[1])
+        )
     if editor == user:
-        english = ", ".join(WATCHED_TABLES.get(f) or WATCHED_FIELDS[f] for f in changed)
-        spanish = ", ".join(_(WATCHED_TABLES.get(f) or WATCHED_FIELDS[f], lang="es") for f in changed)
+        english = ", ".join(WATCHED_TABLES.get(f) or WATCHED_FIELDS.get(f) or f for f in changed)
+        spanish = ", ".join(_(WATCHED_TABLES.get(f) or WATCHED_FIELDS.get(f) or f, lang="es") for f in changed)
         _refuse(
             _(EDITOR_TEXT, lang="es").format(doc.name, spanish, production[0])
             + " / "
