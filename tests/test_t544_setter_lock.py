@@ -20,6 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import frappe  # noqa: E402
+import test_t534_ghost_rights as G  # noqa: E402
 from test_t528_install import TRACK, WO_WORKFLOW, RecordSite  # noqa: E402
 
 from rnd_warehouse_management import hooks  # noqa: E402
@@ -293,6 +294,38 @@ class TestDisableLeavesAnAdministratorsSetter(unittest.TestCase):
                 (st["track_changes_setter_of_this_module"], st["track_changes_setter_recorded_but_an_administrators"]),
                 (None, SETTER),
             )
+
+
+@unittest.skipUnless(os.path.exists(G.PP_JSON), "the bench's ERPNext source is not here")
+class TestAFaultInTheNewWrites(G.GhostCase):
+    """Every new write of enable / disable rolls back on a fault, cut after each of its writes."""
+
+    def test_enable_making_the_deleted_setter_again(self):
+        def prepare(site):
+            site.rec.core_track_changes = 1  # the DocType's own value keeps Track Changes on (else enable refuses)
+            G.enabled(site)
+            del site.rec.records[("Property Setter", SETTER)]  # a trusted power deleted it
+
+        def after(site):
+            self.assertEqual(W.status()["track_changes_setter_recorded_but_missing"], SETTER)  # as before the run
+            W.enable()  # the second run makes it
+            self.assertEqual(int(site.rec.find("Property Setter", TRACK)["is_system_generated"]), 1)
+            self.assertEqual(W.status()["track_changes_setter_of_this_module"], SETTER)
+
+        self.check_every_cut(lambda: G.GhostSite(plans=G.pp_plans()), prepare, W.enable, after)
+
+    def test_disable_leaving_an_administrators_setter(self):
+        def prepare(site):
+            G.enabled(site)
+            site.rec.records[("Property Setter", SETTER)]["is_system_generated"] = 0
+
+        def after(site):
+            W.disable()  # the second run
+            self.assertNotIn(W.TRACK_KEY, site.stored)
+            self.assertEqual(site.rec.find("Property Setter", TRACK)["is_system_generated"], 0)  # left
+            self.assertIsNone(W.status()["box_and_rights_disagree"])
+
+        self.check_every_cut(lambda: G.GhostSite(plans=G.pp_plans()), prepare, W.disable, after)
 
 
 if __name__ == "__main__":
