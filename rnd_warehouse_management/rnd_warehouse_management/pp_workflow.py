@@ -1156,8 +1156,9 @@ DIFF_KEYS = ("changed", "added", "removed", "row_changed")
 
 def readable(data):
     """A Version's data in the shape `save_version` writes (TASKS-544 SF1): a dict whose diff lists, where present, are
-    lists of non-empty lists starting with a fieldname, and which every reader of a row (`state_move`,
-    `touches_watched`) reads without raising. Anything else is a row that cannot be read (UNREADABLE)."""
+    lists of non-empty lists starting with a fieldname. Anything else is a row that cannot be read (UNREADABLE). This
+    is all the readers of a row's data need (`state_move`, `touches_watched`, the only two: they read c[0] of each
+    entry of those four keys, and c[1], c[2] only when len(c) > 2), so neither can raise on a row that passes."""
     if not isinstance(data, dict):
         return False
     for key in DIFF_KEYS:
@@ -1168,11 +1169,6 @@ def readable(data):
             return False
         if not all(isinstance(c, (list, tuple)) and c and isinstance(c[0], str) for c in rows):
             return False
-    try:
-        state_move(data)
-        touches_watched(data)
-    except Exception:
-        return False
     return True
 
 
