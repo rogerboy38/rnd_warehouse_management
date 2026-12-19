@@ -85,6 +85,12 @@ doc_events = {
         "before_validate": "rnd_warehouse_management.rnd_warehouse_management.pp_workflow.property_setter_before_validate",
         "on_trash": "rnd_warehouse_management.rnd_warehouse_management.pp_workflow.property_setter_on_trash",
     },
+    # owner ruling in the TASKS-544 session, "Lock the workflow too": the Production Plan confirmation's Workflow
+    "Workflow": {
+        "before_validate": "rnd_warehouse_management.rnd_warehouse_management.pp_workflow.workflow_before_validate",
+        "on_trash": "rnd_warehouse_management.rnd_warehouse_management.pp_workflow.workflow_on_trash",
+        "before_rename": "rnd_warehouse_management.rnd_warehouse_management.pp_workflow.workflow_before_rename",
+    },
     "Warehouse": {
         # TASKS-344 H-3: before_validate runs before Frappe honours ignore_validate; before_save does not
         "before_validate": "rnd_warehouse_management.rnd_warehouse_management.warehouse.before_validate",

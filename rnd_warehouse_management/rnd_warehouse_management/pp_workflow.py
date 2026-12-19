@@ -386,7 +386,8 @@ def assert_workflow():
         doc = frappe.get_doc({"doctype": "Workflow", **SPEC_FIELDS, "is_active": 0})
         doc.set("states", spec_states())
         doc.set("transitions", spec_transitions())
-        doc.insert(ignore_permissions=True)
+        with setter_writes():
+            doc.insert(ignore_permissions=True)
         say(f"Workflow {WORKFLOW} made, INACTIVE")
         return True
     doc = frappe.get_doc("Workflow", WORKFLOW)
@@ -397,7 +398,8 @@ def assert_workflow():
     doc.update(SPEC_FIELDS)
     doc.set("states", spec_states())
     doc.set("transitions", spec_transitions())
-    doc.save(ignore_permissions=True)  # is_active as it was
+    with setter_writes():
+        doc.save(ignore_permissions=True)  # is_active as it was
     say(f"Workflow {WORKFLOW} put back as it must be ({', '.join(what)}); active box left at {int(doc.is_active)}")
     return True
 
@@ -595,7 +597,7 @@ _WRITING = []  # non-empty only inside `setter_writes`
 
 @contextmanager
 def setter_writes():
-    """This module's own writes of the setter, let through the lock."""
+    """This module's own writes of the setter and of the Workflow record, let through the locks."""
     _WRITING.append(True)
     try:
         yield
@@ -660,6 +662,65 @@ def property_setter_on_trash(doc, method=None):
     """Property Setter on_trash: deleting the setter is refused while the lock is on."""
     if _locked() and is_track_setter(doc):
         _lock_refuse(doc)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the lock on the Workflow record (owner ruling in the TASKS-544 session, "Lock the workflow too")
+# ---------------------------------------------------------------------------------------------------------------
+
+# With the active box off every rule of this module is off (before_validate returns at once). So, while the lock
+# holds (`_locked`: on, or the install recorded; never inside this module's own writes), Workflow doc events
+# (hooks.py: before_validate, on_trash, before_rename) refuse: (a) unticking Is Active on this module's record;
+# (b) any other Workflow of Production Plan inserted or saved active (Frappe's set_active would switch this one off
+# by raw SQL in `validate`, which runs after before_validate); (c) deleting this module's record; (d) changing its
+# document_type or workflow_state_field; (e) renaming it, or another record into its name (is_on() reads the name).
+# Other edits of the record (states, transitions, roles) are not locked: `enable` puts them back, and ruling 84 does
+# not read transitions. Trusted (no doc event): frappe.db.set_value, frappe.db.sql (also Frappe's own set_active
+# UPDATE, reached only through a save refused under (b)).
+WORKFLOW_LOCK_TEXT = (
+    "The workflow {0} on Production Plan cannot be switched off, replaced, renamed or deleted, nor its document type "
+    "or state field changed, while the Production Plan confirmation is installed: with it off every confirmation "
+    "rule is off. A user with the role {1} must run disable first."
+)
+WORKFLOW_LOCKED_FIELDS = ("document_type", "workflow_state_field")
+
+
+def _workflow_refuse(name):
+    frappe.throw(
+        _(WORKFLOW_LOCK_TEXT, lang="es").format(name or "", _(SYSTEMS, lang="es"))
+        + " / "
+        + WORKFLOW_LOCK_TEXT.format(name or "", SYSTEMS),
+        frappe.PermissionError,
+        title=_(WORKFLOW),
+    )
+
+
+def workflow_before_validate(doc, method=None):
+    """Workflow before_validate: (a), (b), (d) above."""
+    if not _locked():
+        return
+    before = doc.get_doc_before_save()
+    if doc.get("name") == WORKFLOW and before is not None:
+        if cint(before.get("is_active")) and not cint(doc.get("is_active")):
+            _workflow_refuse(doc.name)
+        if any(cstr(doc.get(f)) != cstr(before.get(f)) for f in WORKFLOW_LOCKED_FIELDS):
+            _workflow_refuse(doc.name)
+        return
+    if doc.get("name") != WORKFLOW and doc.get("document_type") == DOCTYPE and cint(doc.get("is_active")):
+        _workflow_refuse(doc.get("name"))
+
+
+def workflow_on_trash(doc, method=None):
+    """Workflow on_trash: (c)."""
+    if _locked() and doc.get("name") == WORKFLOW:
+        _workflow_refuse(doc.name)
+
+
+def workflow_before_rename(doc, method=None, old=None, new=None, merge=False):
+    """Workflow before_rename: (e). Workflow allows rename (workflow.json allow_rename 1); Frappe calls a doc event
+    as f(doc, method, old, new, merge) (model/document.py:1563, rename_doc.py:166)."""
+    if _locked() and WORKFLOW in (old, new):
+        _workflow_refuse(old)
 
 
 def turn_on_track_changes():
@@ -869,7 +930,8 @@ def enable():
     was_on = bool(doc.is_active)
     if not was_on:
         doc.is_active = 1
-        doc.save(ignore_permissions=True)
+        with setter_writes():
+            doc.save(ignore_permissions=True)
     promoted = promote_awaiting_quality()  # before the mapping, which would send them to Draft (no such state now)
     mapped = map_existing_plans(reset_drafts=not was_on)
     actions = tidy_workflow_actions(quiet=True)
@@ -904,7 +966,8 @@ def disable():
     if was_on:
         doc = frappe.get_doc("Workflow", WORKFLOW)
         doc.is_active = 0
-        doc.save(ignore_permissions=True)
+        with setter_writes():
+            doc.save(ignore_permissions=True)
     perm_rows.revoke(RIGHTS_KEY, say=say)
     turn_off_track_changes()
     if was_on:  # nobody can act while it is off: its Open rows closed (only when it was this module's, active)
