@@ -118,6 +118,10 @@ class RecordSite:
         self.records[(data["doctype"], data["name"])] = json.loads(json.dumps(data))
         self.writes.append((how, data["doctype"], data["name"]))
 
+    def set_value(self, dt, name, field, value=None, update_modified=True, **k):
+        self.records[(dt, name)][field] = value
+        self.writes.append(("set_value", dt, name, field, value, update_modified))
+
     def find(self, dt, filters):
         if isinstance(filters, str):
             return self.records.get((dt, filters))
@@ -177,7 +181,11 @@ class RecordSite:
         )
         if setter:
             track = int(setter["value"])
-        return frappe._dict(get_field=lambda f: f in site.pp_fields, track_changes=track)
+
+        def get_field(f):  # the DocType's fields, and a Custom Field once inserted (Frappe's meta merges them)
+            return f in site.pp_fields or bool(site.find("Custom Field", {"dt": dt, "fieldname": f}))
+
+        return frappe._dict(get_field=get_field, track_changes=track)
 
     def patch(self):
         db = mock.MagicMock()
@@ -186,6 +194,7 @@ class RecordSite:
         db.has_column.return_value = False
         db.get_default.side_effect = lambda key: self.defaults.get(key)
         db.set_default.side_effect = lambda key, value: self.defaults.__setitem__(key, value)
+        db.set_value.side_effect = self.set_value  # TASKS-544 item 5: the flag of the workflow's Custom Fields
         return [
             mock.patch.object(frappe, "db", db),
             mock.patch.object(frappe, "delete_doc", side_effect=self.delete_doc),

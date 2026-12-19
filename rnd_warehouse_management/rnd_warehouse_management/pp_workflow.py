@@ -299,10 +299,69 @@ def _ensure_confirmer_field():
             "print_hide": 1,
             "report_hide": 1,
             "insert_after": "status",
+            "is_system_generated": 1,  # TASKS-544 item 5: Customize Form's Reset to defaults keeps it
         }
     ).insert(ignore_permissions=True)
     say(f"Custom Field {DOCTYPE}.{CONFIRMER_FIELD} made (hidden, read only, not copied)")
     return None
+
+
+def _ensure_state_field():
+    """The workflow's state field, made here before the Workflow record so that Frappe's
+    Workflow.create_custom_field_for_workflow_state (workflow.py:43-66) finds it and makes none: the same field as
+    Frappe's (Link to Workflow State, hidden, allow on submit, not copied, owner Administrator), with
+    is_system_generated 1 (TASKS-544 item 5)."""
+    if frappe.get_meta(DOCTYPE).get_field(STATE_FIELD):
+        return
+    frappe.get_doc(
+        {
+            "doctype": "Custom Field",
+            "dt": DOCTYPE,
+            "__islocal": 1,
+            "fieldname": STATE_FIELD,
+            "label": STATE_FIELD.replace("_", " ").title(),
+            "hidden": 1,
+            "allow_on_submit": 1,
+            "no_copy": 1,
+            "fieldtype": "Link",
+            "options": "Workflow State",
+            "owner": "Administrator",
+            "is_system_generated": 1,
+        }
+    ).insert(ignore_permissions=True)
+    say(f"Custom Field {DOCTYPE}.{STATE_FIELD} made (hidden, system generated)")
+
+
+# TASKS-544 item 5 (VM3 must-not 7): Customize Form's Reset to defaults (customize_form.py reset_customization)
+# deletes every Custom Field of the DocType with is_system_generated 0, the workflow's two fields included.
+WORKFLOW_FIELDS = (STATE_FIELD, CONFIRMER_FIELD)
+
+
+def flag_workflow_fields():
+    """The workflow's Custom Fields set is_system_generated 1 where they are 0 (a plain flag write: no save, no DDL,
+    `modified` kept). Returns the fields changed."""
+    changed = []
+    for fieldname in WORKFLOW_FIELDS:
+        row = frappe.db.get_value(
+            "Custom Field", {"dt": DOCTYPE, "fieldname": fieldname}, ["name", "is_system_generated"], as_dict=True
+        )
+        if row and not cint(row.is_system_generated):
+            frappe.db.set_value("Custom Field", row.name, "is_system_generated", 1, update_modified=False)
+            changed.append(row.name)
+    say(f"Custom Field: is_system_generated set on {len(changed)} of the workflow's fields {changed}")
+    return changed
+
+
+def workflow_fields_disagree():
+    """The workflow's fields that are missing, or present without is_system_generated 1."""
+    out = []
+    for fieldname in WORKFLOW_FIELDS:
+        flag = frappe.db.get_value("Custom Field", {"dt": DOCTYPE, "fieldname": fieldname}, "is_system_generated")
+        if flag is None:
+            out.append(f"{fieldname}: missing")
+        elif not cint(flag):
+            out.append(f"{fieldname}: not system generated (Reset to defaults would delete it)")
+    return out
 
 
 def assert_workflow():
@@ -320,6 +379,7 @@ def assert_workflow():
     if wrong:
         say(f"{wrong}: nothing more done")
         return False
+    _ensure_state_field()
     for line in _ensure_masters():
         say(f"{line} made")
     if not owner_type:
@@ -774,6 +834,7 @@ def enable():
     perm_rows.take_back_roles(RIGHTS_KEY, DOCTYPE, keep={role for role, _r in CONFIRMER_RIGHTS}, say=say)
     perm_rows.grant(RIGHTS_KEY, DOCTYPE, CONFIRMER_RIGHTS, say=say)
     turn_on_track_changes()
+    flagged = flag_workflow_fields()
     doc = frappe.get_doc("Workflow", WORKFLOW)
     was_on = bool(doc.is_active)
     if not was_on:
@@ -800,6 +861,7 @@ def enable():
         rows_changed_by_this_module=mapped,
         workflow_actions=actions,
         moved_from_awaiting_quality=promoted,
+        fields_flagged=flagged,
     )
     return out
 
@@ -876,6 +938,7 @@ def status():
     if frappe.db.has_column(DOCTYPE, STATE_FIELD):
         out["plans"] = frappe.db.sql(STATUS_SQL)
     out["box_and_rights_disagree"] = _disagreement(out["active"], bool(perm_rows._load(RIGHTS_KEY)))
+    out["fields_disagree"] = workflow_fields_disagree() if out["active"] else []
     for key, value in out.items():
         say(f"{key}: {value}")
     return out
@@ -899,10 +962,28 @@ def before_insert(doc, method=None):
     doc.set(CONFIRMER_FIELD, None)
 
 
+FIELDS_MISSING_TEXT = (
+    "Production Plan {0} cannot change its state: the field {1} of the confirmation workflow is missing on "
+    "Production Plan, so the change would not be saved. A user with the role {2} must run enable again, which "
+    "restores it."
+)
+
+
 def before_validate(doc, method=None):
     if not is_on():
         return
     before = doc.get_doc_before_save()
+    # TASKS-544 item 5: a field of the workflow missing from the meta (deleted by Reset to defaults before it was
+    # flagged) would let the move "pass" and save nothing; refused loud instead
+    if (before.get(STATE_FIELD) if before else None) != doc.get(STATE_FIELD):
+        meta = frappe.get_meta(DOCTYPE)
+        for fieldname in WORKFLOW_FIELDS:
+            if not meta.get_field(fieldname):
+                _refuse(
+                    _(FIELDS_MISSING_TEXT, lang="es").format(doc.name, fieldname, _(SYSTEMS, lang="es"))
+                    + " / "
+                    + FIELDS_MISSING_TEXT.format(doc.name, fieldname, SYSTEMS)
+                )
     # Frappe does not protect `owner` on update (BaseDocument.update copies it, db_update writes it): a creator who
     # rewrote it could pass the creator check, Frappe's has_approval_access included. While the switch is on, no save
     # may change it; the creator check reads the STORED owner.
