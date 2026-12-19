@@ -939,6 +939,7 @@ def status():
         out["plans"] = frappe.db.sql(STATUS_SQL)
     out["box_and_rights_disagree"] = _disagreement(out["active"], bool(perm_rows._load(RIGHTS_KEY)))
     out["fields_disagree"] = workflow_fields_disagree() if out["active"] else []
+    out["plans_enable_would_give_an_open_row"] = would_open(out["active"])
     for key, value in out.items():
         say(f"{key}: {value}")
     return out
@@ -1298,6 +1299,35 @@ def open_missing_action(doc):
         return None
     wa.create_workflow_actions_for_roles(roles, doc)
     return state
+
+
+# TASKS-544 item 6: what `enable` would open, read before it runs. The state each draft will be in after enable's own
+# pass (promote_awaiting_quality, then map_existing_plans): from off, every draft goes to Draft; from on, Awaiting
+# Quality goes to Confirmed, a state of DRAFT_STATES is kept, any other to Draft. Every state of DRAFT_STATES has a
+# next transition with no condition (TRANSITIONS), so each such draft without an Open row of that state gets one.
+STATE_AFTER_ENABLE_ON = (
+    "case when ifnull(p.`workflow_state`, '') = %(quality)s then %(confirmed)s"
+    " when ifnull(p.`workflow_state`, '') in %(states)s then p.`workflow_state` else %(draft)s end"
+)
+WOULD_OPEN_SQL = (
+    "select count(*) from `tabProduction Plan` p where p.docstatus = 0 and not exists ("
+    "select 1 from `tabWorkflow Action` a where a.reference_doctype = %(doctype)s and a.reference_name = p.name"
+    " and a.status = 'Open' and a.workflow_state = {state})"
+)
+
+
+def would_open(active):
+    """The number of draft plans `enable` would give an Open Workflow Action (no age limit): those with no Open row of
+    the state they will be in after enable. One query."""
+    state = STATE_AFTER_ENABLE_ON if active and frappe.db.has_column(DOCTYPE, STATE_FIELD) else "%(draft)s"
+    values = {
+        "doctype": DOCTYPE,
+        "quality": AWAIT_QUALITY,
+        "confirmed": CONFIRMED,
+        "states": DRAFT_STATES,
+        "draft": DRAFT,
+    }
+    return frappe.db.sql(WOULD_OPEN_SQL.format(state=state), values)[0][0]
 
 
 def open_missing_actions_of_draft_plans():

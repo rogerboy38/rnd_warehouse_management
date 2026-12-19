@@ -47,7 +47,7 @@ OLD_RIGHTS = (("Manufacturing Manager", ("read", "write")), ("Quality Manager", 
 patch_query_execute()  # what frappe.init does: a query's run() goes to frappe.local.db.sql
 
 WA_DDL = """
-create table `tabWorkflow Action` (name text, reference_doctype text, reference_name text, workflow_state text,
+create table if not exists `tabWorkflow Action` (name text, reference_doctype text, reference_name text, workflow_state text,
     status text, completed_by text, completed_by_role text, modified text, modified_by text, user text);
 create table `tabWorkflow Action Permitted Role` (name text, parent text, parenttype text, parentfield text,
     role text);

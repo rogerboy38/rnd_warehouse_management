@@ -544,6 +544,12 @@ class SqlitePlans:
         )
         rows = [tuple(r) + (None,) * (5 - len(r)) for r in rows]
         self.con.executemany("insert into `tabProduction Plan` values (?, ?, ?, ?, ?)", rows)
+        # TASKS-544 item 6: status reads the Open Workflow Action rows (empty here; test_t534_ghost_rights fills them)
+        self.con.execute(
+            "create table if not exists `tabWorkflow Action` (name text, reference_doctype text, reference_name text,"
+            " workflow_state text, status text, completed_by text, completed_by_role text, modified text,"
+            " modified_by text, user text)"
+        )
         self.versions = []  # TASKS-541 item 4: the Version rows enable inserts (frappe.get_doc(...).insert())
 
     def version_doc(self, data):
