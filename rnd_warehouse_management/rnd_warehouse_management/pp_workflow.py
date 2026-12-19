@@ -528,6 +528,16 @@ def track_changes_blocked():
     return (recorded, RECORDED_DELETED) if recorded else None
 
 
+def recorded_row(name):
+    """The Property Setter a record names, with what identifies it, else None."""
+    return frappe.db.get_value("Property Setter", name, [*TRACK_FILTERS, "is_system_generated"], as_dict=True)
+
+
+def is_track_row(row):
+    """The row is the Production Plan track_changes setter (TRACK_FILTERS)."""
+    return all(row.get(k) == v for k, v in TRACK_FILTERS.items())
+
+
 def track_changes_setter_case():
     """Which setter case `status` sees (the owner's ruling in the TASKS-544 session, "Leave it, lock it": an
     administrator's own setter is kept by `enable`, not recorded, locked while on, never deleted by `disable`)."""
@@ -535,6 +545,9 @@ def track_changes_setter_case():
         "Property Setter", TRACK_FILTERS, ["name", "value", "is_system_generated"], as_dict=True
     )
     mine, missing, theirs = track_changes_setter_status()
+    recorded = perm_rows.stored_default(TRACK_KEY)
+    if recorded and not (mine or missing or theirs):
+        return f"recorded name {recorded} is not this module's setter: disable leaves it and clears the record"
     if mine:
         return "this module's own (recorded, system generated): disable deletes it"
     if missing:
@@ -556,10 +569,12 @@ def track_changes_setter_status():
     recorded = perm_rows.stored_default(TRACK_KEY)
     if not recorded:
         return None, None, None
-    flag = frappe.db.get_value("Property Setter", recorded, "is_system_generated")
-    if flag is None:
+    row = recorded_row(recorded)
+    if row is None:
         return None, recorded, None
-    if cint(flag):
+    if not is_track_row(row):  # an overwritten record: neither this module's setter nor missing
+        return None, None, None
+    if cint(row.is_system_generated):
         return recorded, None, None
     return None, None, recorded
 
@@ -770,9 +785,13 @@ def turn_off_track_changes():
     name = perm_rows.stored_default(TRACK_KEY)
     if not name:
         return None
-    flag = frappe.db.get_value("Property Setter", name, "is_system_generated")
-    if flag is None:
+    row = recorded_row(name)
+    flag = row.is_system_generated if row else None
+    if row is None:
         say(f"Track Changes: the recorded Property Setter {name} is gone; nothing to remove")
+    elif not is_track_row(row):
+        # an overwritten record (e.g. a System Settings field of the same name) must never delete another setter
+        say(f"Track Changes: recorded name {name} is not this module's setter; left")
     elif cint(flag):
         with setter_writes():
             frappe.delete_doc("Property Setter", name, ignore_permissions=True, force=True)

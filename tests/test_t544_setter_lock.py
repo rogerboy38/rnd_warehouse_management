@@ -309,6 +309,38 @@ def case(site):
     return st["track_changes_setter_case"]
 
 
+class TestAnOverwrittenRecordNeverDeletesAnotherSetter(unittest.TestCase):
+    """Item 4 defect fix: TRACK_KEY overwritten (a System Settings Custom Field of the same name, through
+    SystemSettings.set_defaults) with another DocType's system-generated setter: disable leaves it."""
+
+    OTHER = {
+        "doctype": "Property Setter",
+        "name": "Item-main-allow_rename",
+        "doc_type": "Item",
+        "doctype_or_field": "DocType",
+        "property": "allow_rename",
+        "value": "1",
+        "is_system_generated": 1,
+    }
+
+    def test_disable_leaves_it_clears_the_record_and_says_so(self):
+        for other in (self.OTHER, dict(self.OTHER, name="Production Plan-main-allow_rename", doc_type=W.DOCTYPE)):
+            with (
+                self.subTest(other=other["name"]),
+                RecordSite([WO_WORKFLOW, other]) as site,
+                mock.patch.object(W.perm_rows, "grant"),
+                mock.patch.object(W.perm_rows, "revoke"),
+            ):
+                quiet(W.enable)
+                site.defaults[W.TRACK_KEY] = other["name"]
+                self.assertTrue(case(site).startswith(f"recorded name {other['name']} is not this module's setter"))
+                said = quiet(W.disable)
+                self.assertEqual(site.records[("Property Setter", other["name"])], other)
+                self.assertNotIn(("delete", "Property Setter", other["name"]), site.writes)
+                self.assertNotIn(W.TRACK_KEY, site.defaults)
+                self.assertIn(f"Track Changes: recorded name {other['name']} is not this module's setter; left", said)
+
+
 class TestTheOwnersRulingLeaveItLockIt(unittest.TestCase):
     """The owner's ruling in the TASKS-544 session, "Leave it, lock it" (option a): enable keeps an administrator's
     own setter and does not record it; the lock protects it while on; disable never deletes it; while on, Customize
