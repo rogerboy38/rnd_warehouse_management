@@ -566,9 +566,9 @@ def track_changes_setter_status():
 # the lock on the Track Changes setting (ruling 91, TASKS-544 item 3)
 # ---------------------------------------------------------------------------------------------------------------
 
-# While the workflow is on, the Production Plan track_changes Property Setter cannot be inserted, changed or deleted,
-# except by this module's own writes (`enable`, `disable`), marked in a module variable for the length of the write
-# only. Nothing else can set it: a Server Script cannot import this module (safe_exec), no request field reaches it,
+# While the workflow is on (or its install is recorded, SF2), the Production Plan track_changes Property Setter cannot
+# be inserted, changed or deleted, except by this module's own writes (`enable`, `disable`), marked in a module
+# variable for the length of the write only. Nothing else can set it: a Server Script cannot import this module (safe_exec), no request field reaches it,
 # and `enable` / `disable` are not whitelisted (bench execute, a process of their own). Doc events of
 # Property Setter (hooks.py): before_validate (every insert and save, also under ignore_validate: Frappe skips
 # `validate`, never `before_validate`) and on_trash (every delete_doc / doc.delete). Routes with no doc event are
@@ -623,8 +623,17 @@ def _lock_refuse(doc):
     )
 
 
+def installed():
+    """This module's install is recorded (TASKS-544 SF2): `enable` always writes the record of the confirmers' rows
+    (perm_rows.grant), `disable` clears it (perm_rows.revoke). An unreadable record counts as installed (fails
+    closed)."""
+    return perm_rows._load(RIGHTS_KEY) != {}
+
+
 def _locked():
-    return is_on() and not _WRITING
+    """The lock holds while the workflow is on OR its install is recorded: unticking the Workflow's active box,
+    activating another workflow or deleting the record does not lift it; only `disable` does."""
+    return not _WRITING and (is_on() or installed())
 
 
 def property_setter_before_validate(doc, method=None):
@@ -992,6 +1001,18 @@ FIELDS_MISSING_TEXT = (
 )
 
 
+def refuse_if_fields_missing(doc):
+    """TASKS-544 item 5 / SF3: a state change on a site where a field of the workflow is missing from the meta."""
+    meta = frappe.get_meta(DOCTYPE)
+    for fieldname in WORKFLOW_FIELDS:
+        if not meta.get_field(fieldname):
+            _refuse(
+                _(FIELDS_MISSING_TEXT, lang="es").format(doc.name, fieldname, _(SYSTEMS, lang="es"))
+                + " / "
+                + FIELDS_MISSING_TEXT.format(doc.name, fieldname, SYSTEMS)
+            )
+
+
 def before_validate(doc, method=None):
     if not is_on():
         return
@@ -999,14 +1020,7 @@ def before_validate(doc, method=None):
     # TASKS-544 item 5: a field of the workflow missing from the meta (deleted by Reset to defaults before it was
     # flagged) would let the move "pass" and save nothing; refused loud instead
     if (before.get(STATE_FIELD) if before else None) != doc.get(STATE_FIELD):
-        meta = frappe.get_meta(DOCTYPE)
-        for fieldname in WORKFLOW_FIELDS:
-            if not meta.get_field(fieldname):
-                _refuse(
-                    _(FIELDS_MISSING_TEXT, lang="es").format(doc.name, fieldname, _(SYSTEMS, lang="es"))
-                    + " / "
-                    + FIELDS_MISSING_TEXT.format(doc.name, fieldname, SYSTEMS)
-                )
+        refuse_if_fields_missing(doc)
     # Frappe does not protect `owner` on update (BaseDocument.update copies it, db_update writes it): a creator who
     # rewrote it could pass the creator check, Frappe's has_approval_access included. While the switch is on, no save
     # may change it; the creator check reads the STORED owner.
@@ -1131,10 +1145,35 @@ def plan_record(name):
             data = json.loads(row.get("data") or "")
         except (TypeError, ValueError):
             data = None
-        if not isinstance(data, dict):
+        if not readable(data):
             data = None
         out.append((row.get("owner"), data, row.get("creation")))
     return out
+
+
+DIFF_KEYS = ("changed", "added", "removed", "row_changed")
+
+
+def readable(data):
+    """A Version's data in the shape `save_version` writes (TASKS-544 SF1): a dict whose diff lists, where present, are
+    lists of non-empty lists starting with a fieldname, and which every reader of a row (`state_move`,
+    `touches_watched`) reads without raising. Anything else is a row that cannot be read (UNREADABLE)."""
+    if not isinstance(data, dict):
+        return False
+    for key in DIFF_KEYS:
+        rows = data.get(key)
+        if rows is None:
+            continue
+        if not isinstance(rows, list):
+            return False
+        if not all(isinstance(c, (list, tuple)) and c and isinstance(c[0], str) for c in rows):
+            return False
+    try:
+        state_move(data)
+        touches_watched(data)
+    except Exception:
+        return False
+    return True
 
 
 def real_user(name):
@@ -1440,6 +1479,7 @@ def on_update(doc, method=None):
 def before_cancel(doc, method=None):
     """A cancelled plan's state is Cancelled (a standard cancel does not run the workflow's state step)."""
     if is_on():
+        refuse_if_fields_missing(doc)  # SF3: before_validate does not run on cancel; the state would stay Submitted
         doc.set(STATE_FIELD, CANCELLED)
 
 

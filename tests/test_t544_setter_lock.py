@@ -151,7 +151,8 @@ class TestTheLock(unittest.TestCase):
         W.property_setter_before_validate(Setter(dict(track(), doc_type="Work Order")))  # insert, another DocType
 
     def test_off_nothing_is_locked(self):
-        with mock.patch.object(W, "is_on", return_value=False):
+        """Off and no install recorded (after `disable`); SF2: the record alone keeps it, test_t544_should_fix."""
+        with mock.patch.object(W, "is_on", return_value=False), mock.patch.object(W, "installed", return_value=False):
             W.property_setter_on_trash(track())
             W.property_setter_before_validate(track(value="0"))
             W.property_setter_before_validate(saved({"value": "0"}))
