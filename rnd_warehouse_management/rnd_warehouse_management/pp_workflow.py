@@ -57,11 +57,12 @@ no mail.
 """
 
 import json
+from contextlib import contextmanager
 
 import frappe
 from frappe import _
 from frappe.model.workflow import WorkflowPermissionError
-from frappe.utils import cint
+from frappe.utils import cint, cstr
 
 from rnd_warehouse_management.rnd_warehouse_management import perm_rows
 
@@ -466,14 +467,109 @@ def track_changes_blocked():
 
 
 def track_changes_setter_status():
-    """(this module's setter, recorded but missing): read from the stored records, never naming a setter that is
-    gone."""
+    """(this module's setter, recorded but missing, recorded but now an administrator's own): read from the stored
+    records, never naming a setter that is gone, nor one Customize Form re-made (is_system_generated 0) as this
+    module's."""
     recorded = perm_rows.stored_default(TRACK_KEY)
     if not recorded:
-        return None, None
-    if frappe.db.exists("Property Setter", recorded):
-        return recorded, None
-    return None, recorded
+        return None, None, None
+    flag = frappe.db.get_value("Property Setter", recorded, "is_system_generated")
+    if flag is None:
+        return None, recorded, None
+    if cint(flag):
+        return recorded, None, None
+    return None, None, recorded
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# the lock on the Track Changes setting (ruling 91, TASKS-544 item 3)
+# ---------------------------------------------------------------------------------------------------------------
+
+# While the workflow is on, the Production Plan track_changes Property Setter cannot be inserted, changed or deleted,
+# except by this module's own writes (`enable`, `disable`), marked in a module variable for the length of the write
+# only. Nothing else can set it: a Server Script cannot import this module (safe_exec), no request field reaches it,
+# and `enable` / `disable` are not whitelisted (bench execute, a process of their own). Doc events of
+# Property Setter (hooks.py): before_validate (every insert and save, also under ignore_validate: Frappe skips
+# `validate`, never `before_validate`) and on_trash (every delete_doc / doc.delete). Routes with no doc event are
+# ruling 91's trusted powers and are left: frappe.db.set_value (also from a Server Script), frappe.db.delete, raw
+# SQL, bulk_delete_property_setters(bypass_hooks=True).
+SETTER_LOCK_TEXT = (
+    "The Track Changes setting of Production Plan (Property Setter {0}) cannot be added, changed or deleted while the "
+    "Production Plan confirmation workflow is on: the confirmation reads who requested and who changed a plan from "
+    "the records it keeps. A user with the role {1} must run disable first."
+)
+LOCKED_FIELDS = (
+    "doc_type",
+    "doctype_or_field",
+    "field_name",
+    "row_name",
+    "property",
+    "value",
+    "property_type",
+    "is_system_generated",
+    "module",
+)
+_WRITING = []  # non-empty only inside `setter_writes`
+
+
+@contextmanager
+def setter_writes():
+    """This module's own writes of the setter, let through the lock."""
+    _WRITING.append(True)
+    try:
+        yield
+    finally:
+        _WRITING.pop()
+
+
+def is_track_setter(doc):
+    """The Property Setter that holds Track Changes of Production Plan (the record TRACK_FILTERS finds)."""
+    return (
+        doc is not None
+        and doc.get("doc_type") == DOCTYPE
+        and doc.get("property") == "track_changes"
+        and (doc.get("doctype_or_field") or "") == "DocType"
+    )
+
+
+def _lock_refuse(doc):
+    frappe.throw(
+        _(SETTER_LOCK_TEXT, lang="es").format(doc.get("name") or "", _(SYSTEMS, lang="es"))
+        + " / "
+        + SETTER_LOCK_TEXT.format(doc.get("name") or "", SYSTEMS),
+        frappe.PermissionError,
+        title=_(WORKFLOW),
+    )
+
+
+def _locked():
+    return is_on() and not _WRITING
+
+
+def property_setter_before_validate(doc, method=None):
+    """Property Setter before_validate: an insert of the setter, or a save that changes any of LOCKED_FIELDS of it
+    (or turns another setter into it), is refused while the lock is on. A save that changes nothing passes."""
+    if not _locked():
+        return
+    before = doc.get_doc_before_save()
+    if before is None:
+        if is_track_setter(doc):
+            _lock_refuse(doc)
+        return
+    if not (is_track_setter(doc) or is_track_setter(before)):
+        return
+    if any(_norm(f, doc.get(f)) != _norm(f, before.get(f)) for f in LOCKED_FIELDS):
+        _lock_refuse(doc)
+
+
+def _norm(field, value):
+    return cint(value) if field == "is_system_generated" else cstr(value)
+
+
+def property_setter_on_trash(doc, method=None):
+    """Property Setter on_trash: deleting the setter is refused while the lock is on."""
+    if _locked() and is_track_setter(doc):
+        _lock_refuse(doc)
 
 
 def turn_on_track_changes():
@@ -496,16 +592,17 @@ def turn_on_track_changes():
             say(f"Track Changes: the record of this module's setter {recorded} cleared (the setter there now is not)")
         say(f"Track Changes: the site's own Property Setter {own.name} (value {own.value}) is left as it is")
         return None
-    frappe.make_property_setter(
-        {
-            "doctype": DOCTYPE,
-            "doctype_or_field": "DocType",
-            "property": "track_changes",
-            "value": "1",
-            "property_type": "Check",
-        },
-        validate_fields_for_doctype=False,
-    )
+    with setter_writes():
+        frappe.make_property_setter(
+            {
+                "doctype": DOCTYPE,
+                "doctype_or_field": "DocType",
+                "property": "track_changes",
+                "value": "1",
+                "property_type": "Check",
+            },
+            validate_fields_for_doctype=False,
+        )
     name = frappe.db.get_value("Property Setter", TRACK_FILTERS, "name")
     frappe.db.set_default(TRACK_KEY, name)
     frappe.clear_cache(doctype=DOCTYPE)
@@ -514,15 +611,23 @@ def turn_on_track_changes():
 
 
 def turn_off_track_changes():
-    """Remove exactly the setter `turn_on_track_changes` made (the value before it was off); nothing else."""
+    """Ruling 88 (TASKS-544 item 4): the recorded setter is deleted only when it is this module's
+    (is_system_generated 1, what Frappe's make_property_setter writes by default); an administrator's own setter of
+    the same name (Customize Form writes 0) is left. The record is cleared either way, and the case met printed."""
     import frappe.defaults
 
     name = perm_rows.stored_default(TRACK_KEY)
     if not name:
         return None
-    if frappe.db.exists("Property Setter", name):
-        frappe.delete_doc("Property Setter", name, ignore_permissions=True, force=True)
+    flag = frappe.db.get_value("Property Setter", name, "is_system_generated")
+    if flag is None:
+        say(f"Track Changes: the recorded Property Setter {name} is gone; nothing to remove")
+    elif cint(flag):
+        with setter_writes():
+            frappe.delete_doc("Property Setter", name, ignore_permissions=True, force=True)
         say(f"Track Changes: Property Setter {name} removed; {DOCTYPE} is back on its own setting")
+    else:
+        say(f"Track Changes: Property Setter {name} is an administrator's own (not system generated): left as it is")
     frappe.defaults.clear_default(key=TRACK_KEY, parent="__default")
     frappe.clear_cache(doctype=DOCTYPE)
     return name
@@ -748,8 +853,12 @@ def status():
             if frappe.db.exists("Custom Field", {"dt": DOCTYPE, "fieldname": f})
         ],
         "track_changes": track_changes_on(),
+        "track_changes_setter": frappe.db.get_value(
+            "Property Setter", TRACK_FILTERS, ["name", "value", "is_system_generated"], as_dict=True
+        ),
         "track_changes_setter_of_this_module": track_changes_setter_status()[0],
         "track_changes_setter_recorded_but_missing": track_changes_setter_status()[1],
+        "track_changes_setter_recorded_but_an_administrators": track_changes_setter_status()[2],
         "plans": [],
         "rights_from": "Custom DocPerm"
         if frappe.db.exists("Custom DocPerm", {"parent": DOCTYPE})

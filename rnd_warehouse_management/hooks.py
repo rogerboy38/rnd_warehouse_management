@@ -80,6 +80,11 @@ doc_events = {
         "on_discard": "rnd_warehouse_management.rnd_warehouse_management.pp_workflow.on_discard",
         "on_update": "rnd_warehouse_management.rnd_warehouse_management.pp_workflow.on_update",
     },
+    # TASKS-544 item 3 (ruling 91): the Production Plan Track Changes setting is locked while its workflow is on
+    "Property Setter": {
+        "before_validate": "rnd_warehouse_management.rnd_warehouse_management.pp_workflow.property_setter_before_validate",
+        "on_trash": "rnd_warehouse_management.rnd_warehouse_management.pp_workflow.property_setter_on_trash",
+    },
     "Warehouse": {
         # TASKS-344 H-3: before_validate runs before Frappe honours ignore_validate; before_save does not
         "before_validate": "rnd_warehouse_management.rnd_warehouse_management.warehouse.before_validate",
