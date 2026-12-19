@@ -281,7 +281,9 @@ class Site:
         self.comments = []
         self.versions = []
         self.clock_n = 0
-        self.track_setter = None  # TASKS-541 setter-time check: the Track Changes Property Setter (creation, modified)
+        # TASKS-541 setter-time check: the Track Changes Property Setter (creation, modified); TASKS-544 item 2: an
+        # enabled site always has one (made by `enable` before any plan moved); None = a site without one
+        self.track_setter = dict(creation=0, modified=0) if track_changes else None
         self.record = []  # TASKS-541: the Version rows as the site stores them (owner, data), read back by get_all
         self.inserted = []  # Workflow Action rows made by create_workflow_actions_for_roles
         self.actions = []  # Workflow Action rows: name, reference_doctype, reference_name, workflow_state, status, roles

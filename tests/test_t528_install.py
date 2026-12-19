@@ -407,18 +407,21 @@ class TestTrackChanges(unittest.TestCase):
                 self.assertEqual(self.setter(site), own)
                 self.assertFalse([w for w in site.writes if w[1] == "Property Setter"])
 
-    def test_core_on_is_left_and_not_recorded(self):
+    def test_core_on_still_gets_this_modules_setter(self):
+        """TASKS-544 item 2: whatever the DocType's own value, `enable` keeps a setter of its own saying 1."""
         with (
             RecordSite([WO_WORKFLOW], core_track_changes=1) as site,
             mock.patch.object(W.perm_rows, "grant"),
             mock.patch.object(W.perm_rows, "revoke"),
         ):
             W.enable()
-            self.assertIsNone(self.setter(site))
-            self.assertNotIn(W.TRACK_KEY, site.defaults)
+            ps = self.setter(site)
+            self.assertEqual((ps["value"], int(ps["is_system_generated"])), ("1", 1))
+            self.assertEqual(site.defaults[W.TRACK_KEY], ps["name"])
             self.assertTrue(W.track_changes_on())
             W.disable()
-            self.assertTrue(W.track_changes_on())
+            self.assertIsNone(self.setter(site))
+            self.assertTrue(W.track_changes_on())  # the DocType's own value
 
 
 class TestTrackChangesOff(unittest.TestCase):

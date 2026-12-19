@@ -477,17 +477,24 @@ def track_changes_setter_status():
 
 
 def turn_on_track_changes():
-    """Track Changes on, the framework's way (a Property Setter), when it is off and no setter of the site's own
-    exists for it. A site's own setting (on, or a setter of its own saying off) is left as it is and not recorded."""
-    if perm_rows.stored_default(TRACK_KEY):
+    """A Property Setter saying Track Changes 1 always exists after `enable` (TASKS-544 item 2: the confirmation is
+    refused without one, whatever the DocType's own value, since the setter's change time is what the setter-time
+    check reads). This module's own (Frappe's make_property_setter: is_system_generated 1), made when there is none,
+    also when the DocType's own value is 1 or the recorded one was deleted. A site's own setter is left as it is and
+    not recorded (one saying 0 never gets here: `enable` refuses first)."""
+    import frappe.defaults
+
+    recorded = perm_rows.stored_default(TRACK_KEY)
+    own = frappe.db.get_value("Property Setter", TRACK_FILTERS, ["name", "value", "is_system_generated"], as_dict=True)
+    if own and own.name == recorded and cint(own.is_system_generated):
         say("Track Changes: this module's setter is recorded already")
         return None
-    own = frappe.db.get_value("Property Setter", TRACK_FILTERS, ["name", "value"], as_dict=True)
     if own:
+        # a setter made in Customize Form takes the same name with is_system_generated 0: not this module's any more
+        if recorded:
+            frappe.defaults.clear_default(key=TRACK_KEY, parent="__default")
+            say(f"Track Changes: the record of this module's setter {recorded} cleared (the setter there now is not)")
         say(f"Track Changes: the site's own Property Setter {own.name} (value {own.value}) is left as it is")
-        return None
-    if track_changes_on():
-        say(f"Track Changes: already on for {DOCTYPE} (its own setting); left as it is")
         return None
     frappe.make_property_setter(
         {
@@ -856,6 +863,14 @@ NO_RECORD_TEXT = (
 )
 
 
+# TASKS-544 item 2 (VM3 must-not 2b): no setter, no confirmation. With the DocType's own value 1 and no setter there is
+# no change time for the setter-time check to read, so a Track Changes off-and-on in between could not be seen.
+NO_SETTER_TEXT = (
+    "Production Plan {0} cannot be confirmed: Track Changes on Production Plan is not held by its own setting "
+    "(Property Setter), so a change of it would not be seen. A user with the role {1} must run enable again, which "
+    "restores it; then a user with the role {2} sends it back and a user with the role {3} requests the confirmation "
+    "again."
+)
 SETTER_NEWER_TEXT = (
     "Production Plan {0} cannot be confirmed: Track Changes on Production Plan was changed after its confirmation "
     "was requested, so the record since that request may be incomplete. A user with the role {1} must send it back, "
@@ -866,7 +881,7 @@ SETTER_NEWER_TEXT = (
 def setter_changed_since(requested_at):
     """True when the Track Changes Property Setter of the plan was created or modified at or after `requested_at`
     (the later of its `creation` and `modified`; one deleted and made again has a new `creation`). With no setter
-    (Track Changes on by the DocType's own value) there is no change time to compare: False."""
+    there is no change time to compare: False (the confirmation is refused before, TASKS-544 item 2)."""
     setter = frappe.db.get_value("Property Setter", TRACK_FILTERS, ["creation", "modified"], as_dict=True)
     if not setter or requested_at is None:
         return False
@@ -984,6 +999,13 @@ def refuse_own_confirmation(doc, stored, user):
             _(TRACK_OFF_TEXT, lang="es").format(doc.name, systems[0], production[0], planner[0])
             + " / "
             + TRACK_OFF_TEXT.format(doc.name, systems[1], production[1], planner[1])
+        )
+    if not frappe.db.get_value("Property Setter", TRACK_FILTERS, "name"):
+        systems, planner = (_(SYSTEMS, lang="es"), SYSTEMS), (_(PLANNER, lang="es"), PLANNER)
+        _refuse(
+            _(NO_SETTER_TEXT, lang="es").format(doc.name, systems[0], production[0], planner[0])
+            + " / "
+            + NO_SETTER_TEXT.format(doc.name, systems[1], production[1], planner[1])
         )
     record = plan_record(doc.name)
     requester, requested_at = latest_request(record, stored)
